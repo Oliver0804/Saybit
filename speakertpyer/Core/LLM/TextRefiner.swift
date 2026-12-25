@@ -89,6 +89,13 @@ final class TextRefiner {
         if transcript != request.transcript {
             log.sensitive("字典替換: \(request.transcript.prefix(60)) → \(transcript.prefix(60))", category: "LLM", level: .info)
         }
+        // ── 僅原文模式：不呼叫 LLM，也不碰服務商設定與 API Key ──
+        if settingsStore.enableRawTextOnly {
+            try Task.checkCancellation()
+            log.info("僅原文模式，不呼叫 LLM", category: "LLM")
+            lastUnhandledTranscript = nil
+            return .text(transcript)
+        }
         let nonEmptySelectedText = request.selectedText.flatMap { $0.isEmpty ? nil : $0 }
         let hasSelectedText = nonEmptySelectedText != nil
         let skills = records.loadSnippets() ?? [:]
@@ -114,6 +121,12 @@ final class TextRefiner {
             systemPrompt = SystemPrompts.forStyle(style)
             contentForLLM = transcript
             existingTextForPayload = pickedText
+        } else if settingsStore.enableFastMode {
+            // ── 快速模式：不判斷意圖，直接當口述整理，單次 LLM 呼叫 ──
+            log.info("快速模式，跳過意圖判斷", category: "LLM")
+            systemPrompt = SystemPrompts.forStyle(style)
+            contentForLLM = transcript
+            existingTextForPayload = nil
         } else {
             // ── 無選取文字：Stage 1 意圖分類（帶 timeout）→ Stage 2 執行 ──
             let intentResult = try await classifyIntentWithTimeout(

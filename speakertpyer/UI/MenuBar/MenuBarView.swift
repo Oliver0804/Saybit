@@ -160,8 +160,6 @@ struct MenuBarView: View {
     }
 
     private var apiKeyReady: Bool {
-        let provider = settingsStore.selectedProvider
-        if !provider.requiresAPIKey { return true }
-        return KeychainHelper.loadAPIKey(for: provider.id)?.isEmpty == false
+        !settingsStore.isAPIKeyMissing
     }
 }

@@ -308,7 +308,7 @@ class VoicePipeline {
         // Check prerequisites（失敗時 returnToIdle 會從 .error 回來而停止聆聽模式，避免無限循環）
         let provider = settingsStore.selectedProvider
         // 試錄沒有 Key 也能跑，只顯示辨識結果
-        if !isTrial, provider.requiresAPIKey, KeychainHelper.loadAPIKey(for: provider.id) == nil {
+        if !isTrial, settingsStore.isAPIKeyMissing {
             log.error("未設定 \(provider.name) API Key", category: "Pipeline")
             session.lastErrorContext = nil
             session.errorRecovery = .apiKey
@@ -368,7 +368,7 @@ class VoicePipeline {
         // 螢幕上下文：與錄音並行 OCR，LLM 前再取結果
         screenContextTask?.cancel()
         screenContextTask = nil
-        if settingsStore.enableScreenContext, !isTrial {
+        if settingsStore.enableScreenContext, !settingsStore.enableRawTextOnly, !isTrial {
             screenContextTask = Task { await ScreenContextCapture.captureFrontWindowText() }
         }
 
@@ -707,8 +707,9 @@ class VoicePipeline {
     @MainActor
     private func finishTrial(transcript: String, generation gen: Int) async {
         var result = TrialResult(transcript: transcript)
-        let provider = settingsStore.selectedProvider
-        if provider.requiresAPIKey, KeychainHelper.loadAPIKey(for: provider.id)?.isEmpty != false {
+        if settingsStore.enableRawTextOnly {
+            // 僅原文：辨識結果就是最終輸出，不標成「AI 整理後」，也不提示缺 Key
+        } else if settingsStore.isAPIKeyMissing {
             result.note = L10n.Onboarding.trialNoKey
         } else {
             do {
@@ -877,7 +878,7 @@ class VoicePipeline {
             modeInstructions: activeMode?.instructions,
             screenContext: screenContext
         )
-        session.modelName = settingsStore.selectedModel
+        session.modelName = settingsStore.enableRawTextOnly ? "" : settingsStore.selectedModel
 
         do {
             let outcome = try await refiner.refine(

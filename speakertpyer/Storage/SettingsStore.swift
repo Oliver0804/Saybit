@@ -289,6 +289,24 @@ class SettingsStore: ObservableObject {
         didSet { UserDefaults.standard.set(previewTimeoutAutoInsert, forKey: "previewTimeoutAutoInsert") }
     }
 
+    // MARK: - AI 處理方式
+
+    /// 僅原文：辨識完直接輸出，完全不呼叫 LLM，也不需要 API Key 或端點
+    @Published var enableRawTextOnly: Bool {
+        didSet { UserDefaults.standard.set(enableRawTextOnly, forKey: "enableRawTextOnly") }
+    }
+
+    /// 快速模式：跳過 Stage 1 意圖判斷，一般口述只呼叫一次 LLM
+    @Published var enableFastMode: Bool {
+        didSet { UserDefaults.standard.set(enableFastMode, forKey: "enableFastMode") }
+    }
+
+    /// 目前的設定需要 API Key 但還沒填（僅原文模式不需要）
+    var isAPIKeyMissing: Bool {
+        guard !enableRawTextOnly, selectedProvider.requiresAPIKey else { return false }
+        return (KeychainHelper.loadAPIKey(for: selectedProvider.id) ?? "").isEmpty
+    }
+
     // MARK: - Smart Send
 
     @Published var enableSmartSend: Bool {
@@ -485,6 +503,8 @@ class SettingsStore: ObservableObject {
         self.enablePreviewBeforeInject = defaults.object(forKey: "enablePreviewBeforeInject") as? Bool ?? false
         self.previewTimeout = defaults.object(forKey: "previewTimeout") as? Double ?? 3.0
         self.previewTimeoutAutoInsert = defaults.object(forKey: "previewTimeoutAutoInsert") as? Bool ?? true
+        self.enableRawTextOnly = defaults.object(forKey: "enableRawTextOnly") as? Bool ?? false
+        self.enableFastMode = defaults.object(forKey: "enableFastMode") as? Bool ?? false
         self.enableSmartSend = defaults.object(forKey: "enableSmartSend") as? Bool ?? false
         self.smartSendDelay = defaults.object(forKey: "smartSendDelay") as? Double ?? 3.0
         self.capsuleScale = defaults.object(forKey: "capsuleScale") as? Double ?? 1.0

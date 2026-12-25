@@ -295,6 +295,14 @@ enum L10n {
         static var insecureURLWarning: String { d("只有本機或區域網路位址（localhost、127.x、10.x、172.16–31.x、192.168.x、*.local）可以用 http://；其他端點請改用 https://，否則 API Key 會以明文傳送。", "只有本机或局域网地址（localhost、127.x、10.x、172.16–31.x、192.168.x、*.local）可以用 http://；其他端点请改用 https://，否则 API Key 会以明文传送。", "http:// is only allowed for local or LAN addresses (localhost, 127.x, 10.x, 172.16–31.x, 192.168.x, *.local). Use https:// for other endpoints, or your API key would be sent in plain text.", "http:// はローカルまたは LAN アドレス（localhost、127.x、10.x、172.16–31.x、192.168.x、*.local）のみ使用できます。それ以外は https:// を使用してください。API Key が平文で送信されてしまいます。") }
         static var localHTTPNote: String { d("這是本機 / 區網的 http:// 端點，API Key 不會加密傳送。", "这是本机 / 局域网的 http:// 端点，API Key 不会加密传送。", "This is a local/LAN http:// endpoint; the API key is not encrypted in transit.", "ローカル / LAN の http:// エンドポイントです。API Key は暗号化されずに送信されます。") }
 
+        // 處理方式（僅原文 / 快速模式）
+        static var processingMode: String { d("AI 處理方式", "AI 处理方式", "AI Processing", "AI 処理方法") }
+        static var rawOnly: String { d("僅原文（不使用 AI）", "仅原文（不使用 AI）", "Raw text only (no AI)", "文字起こしのみ（AI を使わない）") }
+        static var rawOnlyDesc: String { d("辨識完直接輸入文字，完全不呼叫 AI，不需要 AI 服務商的 API Key 或端點。不會去除贅字或翻譯，語音模式也不會套用；有選取文字時會直接取代。個人字典仍會套用。開啟後，下方的 AI 設定都不會用到。", "识别完直接输入文字，完全不调用 AI，不需要 AI 服务商的 API Key 或端点。不会去除赘字或翻译，语音模式也不会套用；有选取文字时会直接取代。个人词典仍会套用。开启后，下方的 AI 设置都不会用到。", "Types the recognized text as is and never calls an AI, so no AI provider key or endpoint is needed. Fillers stay in, nothing is translated and voice modes are ignored; selected text is replaced. Your personal dictionary still applies. The AI settings below are unused while this is on.", "認識したテキストをそのまま入力し、AI は一切呼び出しません。AI プロバイダーの API Key やエンドポイントは不要です。言い淀みの除去や翻訳は行わず、音声モードも適用されません。選択中のテキストは置き換えられます。個人辞書は適用されます。オンの間、下の AI 設定は使われません。") }
+        static var fastMode: String { d("快速模式", "快速模式", "Fast mode", "高速モード") }
+        static var fastModeDesc: String { d("跳過意圖判斷，每次口述少呼叫一次 AI，更快也更省。開啟後，直接用說的建立行事曆或提醒、翻譯、改寫和觸發技能都不會生效；選取文字後下指令和語音模式不受影響。", "跳过意图判断，每次口述少调用一次 AI，更快也更省。开启后，直接用说的创建日历或提醒、翻译、改写和触发技能都不会生效；选取文字后下指令和语音模式不受影响。", "Skips intent detection, saving one AI call per dictation. Spoken requests to create events or reminders, translate, rewrite or run a skill stop working; commands on selected text and voice modes still work.", "意図の判定を省き、1 回の入力につき AI 呼び出しを 1 回減らします。オンの間は、話すだけでの予定やリマインダーの作成、翻訳、書き換え、スキルの実行はできません。選択テキストへの指示と音声モードは使えます。") }
+        static var rawOnlyNoSummary: String { d("僅原文模式不會呼叫 AI。要產生摘要，請先到「設定 → AI 引擎」關閉僅原文模式。", "仅原文模式不会调用 AI。要生成摘要，请先到「设置 → AI 引擎」关闭仅原文模式。", "Raw text only never calls an AI. Turn it off in Settings → AI Engine to create a summary.", "「文字起こしのみ」では AI を呼び出しません。要約するには「設定 → AI エンジン」でオフにしてください。") }
+
         // Advanced LLM Parameters
         static var advancedParams: String { d("進階參數", "高级参数", "Advanced Parameters", "詳細パラメータ") }
         static var useCustomParams: String { d("使用自訂 LLM 參數", "使用自定义 LLM 参数", "Use Custom LLM Parameters", "カスタム LLM パラメータを使用") }
@@ -580,6 +588,8 @@ enum L10n {
         static var choiceLocalDesc: String { d("完全不離開這台 Mac、免費、不用申請任何帳號。品質較弱，偶爾會留下「嗯、那個」。需要 macOS 26 並開啟 Apple Intelligence。", "完全不离开这台 Mac、免费、不用申请任何账号。质量较弱，偶尔会留下「嗯、那个」。需要 macOS 26 并开启 Apple Intelligence。", "Never leaves this Mac, free, no account needed. Weaker quality — may leave some fillers. Requires macOS 26 with Apple Intelligence on.", "この Mac から出ません。無料でアカウント不要。品質はやや劣り、言い淀みが残ることがあります。macOS 26 と Apple Intelligence が必要です。") }
         static var choiceServerTitle: String { d("自架伺服器（Ollama / LM Studio）", "自建服务器（Ollama / LM Studio）", "Self-hosted server (Ollama / LM Studio)", "セルフホスト（Ollama / LM Studio）") }
         static var choiceServerDesc: String { d("進階選項：先選這個，完成引導後到「設定 → AI 引擎」填入伺服器位址。", "进阶选项：先选这个，完成引导后到「设置 → AI 引擎」填入服务器地址。", "Advanced: pick this now, then enter the server address in Settings → AI Engine after setup.", "上級者向け：これを選び、セットアップ後に「設定 → AI エンジン」でサーバーアドレスを入力します。") }
+        static var choiceRawTitle: String { d("不使用 AI（僅原文）", "不使用 AI（仅原文）", "No AI (raw text only)", "AI を使わない（文字起こしのみ）") }
+        static var choiceRawDesc: String { d("辨識完直接輸入文字，不需要 API Key。不會去除贅字、調整語氣或翻譯。", "识别完直接输入文字，不需要 API Key。不会去除赘字、调整语气或翻译。", "Types the recognized text as is; no API key needed. No filler removal, tone changes or translation.", "認識したテキストをそのまま入力します。API Key は不要です。言い淀みの除去、口調の調整、翻訳は行いません。") }
         static var localAvailable: String { d("這台 Mac 可以使用", "这台 Mac 可以使用", "Available on this Mac", "この Mac で利用できます") }
 
         // API key step (detailed)

@@ -128,7 +128,8 @@ struct FileTranscriptionView: View {
                             Label(L10n.Transcribe.summarize, systemImage: "sparkles")
                         }
                         .buttonStyle(.borderedProminent)
-                        .disabled(model.isSummarizing)
+                        .disabled(model.isSummarizing || settingsStore.enableRawTextOnly)
+                        .help(settingsStore.enableRawTextOnly ? L10n.API.rawOnlyNoSummary : "")
                     }
                 }
             }

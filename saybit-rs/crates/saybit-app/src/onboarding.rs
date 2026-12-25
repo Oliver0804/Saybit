@@ -27,6 +27,8 @@ const STEPS: [Step; 6] = [Step::Language, Step::Permissions, Step::AiChoice, Ste
 pub enum AiChoice {
     Cloud,
     Server,
+    /// 不使用 AI，只輸出辨識文字
+    RawOnly,
 }
 
 /// 引導裡快速選擇的雲端服務商
@@ -70,7 +72,9 @@ pub struct Onboarding {
 
 impl Onboarding {
     pub fn new(settings: &Settings, smoke: bool) -> Self {
-        let choice = if matches!(settings.selected_provider_id.as_str(), "ollama" | "lmstudio") {
+        let choice = if settings.raw_text_only {
+            AiChoice::RawOnly
+        } else if matches!(settings.selected_provider_id.as_str(), "ollama" | "lmstudio") {
             AiChoice::Server
         } else {
             AiChoice::Cloud
@@ -282,6 +286,7 @@ impl Onboarding {
         for (choice, icon, title, desc) in [
             (AiChoice::Cloud, "☁", "onb.choiceCloudTitle", "onb.choiceCloudDesc"),
             (AiChoice::Server, "🖥", "onb.choiceServerTitle", "onb.choiceServerDesc"),
+            (AiChoice::RawOnly, "📝", "onb.choiceRawTitle", "onb.choiceRawDesc"),
         ] {
             let selected = self.choice == choice;
             let frame = theme::glass_card().stroke(egui::Stroke::new(
@@ -310,7 +315,9 @@ impl Onboarding {
 
     fn select_choice(&mut self, choice: AiChoice, settings: &mut Settings) {
         self.choice = choice;
+        settings.raw_text_only = choice == AiChoice::RawOnly;
         match choice {
+            AiChoice::RawOnly => {} // 不使用服務商，保留原本的選擇供日後切回
             AiChoice::Server => {
                 if !matches!(settings.selected_provider_id.as_str(), "ollama" | "lmstudio") {
                     select_provider(settings, "ollama");
@@ -677,6 +684,20 @@ mod tests {
         assert_eq!(o.next(), Step::Done);
         snap.trial = Some(Default::default());
         assert_eq!(o.next_label(&snap), "common.next");
+    }
+
+    #[test]
+    fn raw_only_choice_toggles_setting_and_skips_key() {
+        let mut s = Settings::default();
+        let mut o = Onboarding::new(&s, true);
+        o.step = Step::AiChoice;
+        o.select_choice(AiChoice::RawOnly, &mut s);
+        assert!(s.raw_text_only);
+        assert_eq!(o.next(), Step::TryIt);
+        assert_eq!(Onboarding::new(&s, true).choice, AiChoice::RawOnly);
+        o.select_choice(AiChoice::Cloud, &mut s);
+        assert!(!s.raw_text_only);
+        assert_eq!(o.next(), Step::ApiKey);
     }
 
     #[test]

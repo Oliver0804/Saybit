@@ -362,7 +362,10 @@ impl SaybitApp {
                 }
             }
         }
-        if old.selected_provider_id != new.selected_provider_id || old.custom_providers != new.custom_providers {
+        if old.selected_provider_id != new.selected_provider_id
+            || old.custom_providers != new.custom_providers
+            || old.raw_text_only != new.raw_text_only
+        {
             self.refresh_api_key_status();
         }
         if old.launch_at_login != new.launch_at_login && !self.smoke {
@@ -388,7 +391,7 @@ impl SaybitApp {
         }
         let s = &self.state.settings;
         self.api_key_missing = match llm::providers::find(s, &s.selected_provider_id) {
-            Some(p) if p.requires_api_key => {
+            Some(p) if p.requires_api_key && !s.raw_text_only => {
                 secure_store::get(&secure_store::llm_account(&p.id)).is_none_or(|k| k.trim().is_empty())
             }
             _ => false,

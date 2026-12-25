@@ -587,7 +587,7 @@ pub fn extract_error_message(body: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     #[test]
@@ -654,7 +654,7 @@ mod tests {
     }
 
     /// 依序回應的本機假伺服器；回傳端點與每次收到的 request body
-    fn fake_server(replies: Vec<(u16, &'static str)>) -> (String, std::thread::JoinHandle<Vec<serde_json::Value>>) {
+    pub(in crate::llm) fn fake_server(replies: Vec<(u16, &'static str)>) -> (String, std::thread::JoinHandle<Vec<serde_json::Value>>) {
         use std::io::{BufReader, Read, Write};
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/v1/chat/completions", l.local_addr().unwrap());

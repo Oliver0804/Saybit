@@ -586,6 +586,13 @@ fn pipeline_prerequisite_failures() {
     h.cmd(toggle());
     assert_eq!(h.state(), PipelineState::Recording);
 
+    // 僅原文模式不呼叫 AI，也不需要 key
+    let mut h = H::new(|s| s.raw_text_only = true);
+    *h.p.api_key.lock() = None;
+    h.cmd(toggle());
+    assert_eq!(h.state(), PipelineState::Recording);
+    assert_eq!(h.core.snapshot().model_name, "");
+
     let mut h = H::new(|_| {});
     *h.p.stt_unavailable.lock() = Some("SenseVoice 模型未下載".into());
     h.cmd(toggle());
@@ -758,6 +765,20 @@ fn pipeline_trial_works_without_api_key_and_reports_ai_failure() {
     assert_eq!(trial.transcript, "你好");
     assert!(matches!(trial.ai_error, Some(TrialAiError::Failed(_))));
     assert!(!h.core.snapshot().can_retry, "試錄失敗不能從膠囊重試，否則會變成真的輸入");
+}
+
+#[test]
+fn pipeline_trial_in_raw_text_only_shows_transcript_without_ai() {
+    for key in [None, Some("sk-test".to_string())] {
+        let mut h = H::new(|s| s.raw_text_only = true);
+        *h.p.api_key.lock() = key;
+        h.cmd(PipelineCommand::ToggleTrial);
+        h.cmd(PipelineCommand::ToggleTrial);
+        h.pump_state(PipelineState::Done);
+        let trial = h.core.snapshot().trial.clone().unwrap();
+        assert_eq!(trial, TrialResult { transcript: "你好".into(), refined: None, ai_error: None });
+        assert_eq!(h.p.refine_calls.load(Ordering::SeqCst), 0);
+    }
 }
 
 #[test]

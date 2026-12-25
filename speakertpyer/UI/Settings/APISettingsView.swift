@@ -38,13 +38,14 @@ struct APISettingsView: View {
 
     // 每張卡片的搜尋關鍵字（卡片顯示與「沒有結果」共用同一份）
     private enum Keys {
+        static let processing = ["AI", "原文", "raw", "快速", "fast", "意圖", "意图", "intent", "不使用", "處理", "处理"]
         static let provider = ["API", "provider", "模型", "model", "服務商", "服务商", "OpenRouter", "Ollama", "LM Studio",
                                "自訂", "custom", "key", "金鑰", "密钥", "本地", "local", "連線", "connection", "test", "測試",
                                "apple", "本機", "離線"]
         static let advanced = ["進階", "advanced", "max_tokens", "penalty", "top_p", "參數", "参数", "高级"]
         static let prompt = ["prompt", "風格", "style", "提示詞", "提示词", "模式"]
         static let tone = ["語氣", "tone", "語調", "语气"]
-        static let all = [provider, advanced, prompt, tone]
+        static let all = [processing, provider, advanced, prompt, tone]
     }
 
     private func shows(_ keys: [String]) -> Bool {
@@ -54,6 +55,20 @@ struct APISettingsView: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 16) {
+                // MARK: - AI 處理方式
+                if shows(Keys.processing) {
+                    GlassCard {
+                        VStack(alignment: .leading, spacing: 14) {
+                            GlassSectionHeader(title: L10n.API.processingMode, icon: "wand.and.stars")
+                            SettingToggle(title: L10n.API.rawOnly, description: L10n.API.rawOnlyDesc,
+                                          isOn: $settingsStore.enableRawTextOnly)
+                            SettingToggle(title: L10n.API.fastMode, description: L10n.API.fastModeDesc,
+                                          isOn: $settingsStore.enableFastMode)
+                                .disabled(settingsStore.enableRawTextOnly)
+                        }
+                    }
+                }
+
                 // MARK: - API 設定（合併：服務商 + API Key + 模型）
                 if shows(Keys.provider) {
                     GlassCard {

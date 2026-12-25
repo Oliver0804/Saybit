@@ -117,8 +117,6 @@ pub fn refine(
     cancel: &CancelToken,
     on_partial: &mut dyn FnMut(&str),
 ) -> anyhow::Result<RefineResult> {
-    let provider = super::providers::selected(settings);
-    let model = settings.selected_model.clone();
     let style = settings.prompt_style;
     let mut usage = TokenUsage::default();
 
@@ -131,6 +129,16 @@ pub fn refine(
             format!("字典替換: {} → {}", preview(&req.transcript, 60), preview(&transcript, 60)),
         );
     }
+    // 僅原文模式：不呼叫 LLM，也不碰服務商設定與 API Key
+    if settings.raw_text_only {
+        if cancel.is_cancelled() {
+            return Err(LlmError::Cancelled.into());
+        }
+        log(LogLevel::Info, "LLM", "僅原文模式，不呼叫 LLM");
+        return Ok(RefineResult { outcome: RefineOutcome::Text(transcript), usage, model: String::new() });
+    }
+    let provider = super::providers::selected(settings);
+    let model = settings.selected_model.clone();
     let selected = req.selected_text.as_deref().filter(|s| !s.is_empty());
     let has_selected = selected.is_some();
     let context_id = crate::app_context::context_identifier(&req.app_context);
@@ -157,6 +165,12 @@ pub fn refine(
         system_prompt = prompts::for_style(style).to_string();
         content = transcript.clone();
         existing = Some(picked);
+    } else if settings.enable_fast_mode {
+        // 快速模式：不判斷意圖，直接當口述整理，單次 LLM 呼叫
+        log(LogLevel::Info, "LLM", "快速模式，跳過意圖判斷");
+        system_prompt = prompts::for_style(style).to_string();
+        content = transcript.clone();
+        existing = None;
     } else {
         let intent = classify_intent(client, settings, &provider, api_key, &model, &transcript, &context_id, &req.skills, cancel, &mut usage)?;
         if intent.intent == "create_event" || intent.intent == "create_reminder" {
@@ -568,6 +582,53 @@ pub fn friendly_error(err: &anyhow::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::llm::client::tests::fake_server;
+
+    fn run(settings: &Settings, selected: Option<&str>, mode: Option<&str>) -> anyhow::Result<RefineResult> {
+        let req = RefineRequest {
+            transcript: "明天開賽比會議".into(),
+            selected_text: selected.map(Into::into),
+            app_context: AppContext::default(),
+            mode_instructions: mode.map(Into::into),
+            dictionary: vec![DictionaryEntry { id: 1, term: "賽比".into(), preferred: "Saybit".into() }],
+            skills: vec![],
+        };
+        refine(&LlmClient::new(), settings, None, &req, &CancelToken::new(), &mut |_| {})
+    }
+
+    fn settings_for(url: &str) -> Settings {
+        Settings {
+            custom_providers: vec![crate::llm::providers::custom("custom-t", "t", url)],
+            selected_provider_id: "custom-t".into(),
+            selected_model: "m".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn llm_raw_text_only_never_calls_provider() {
+        // 預設服務商需要 key、這裡沒給；只要碰到 LLM 就會是 NoApiKey
+        let s = Settings { raw_text_only: true, enable_fast_mode: true, ..Default::default() };
+        for (selected, mode) in [(None, None), (Some("選取"), None), (None, Some("翻譯成英文"))] {
+            let r = run(&s, selected, mode).unwrap();
+            assert!(matches!(r.outcome, RefineOutcome::Text(t) if t == "明天開Saybit會議"));
+            assert_eq!(r.model, "");
+            assert_eq!(r.usage.total_tokens, 0);
+        }
+        assert!(run(&Settings::default(), None, None).is_err(), "關閉時才需要 key");
+    }
+
+    #[test]
+    fn llm_fast_mode_makes_single_call() {
+        const OK: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"好\"}}]}\n\ndata: [DONE]\n\n";
+        for (fast, calls) in [(true, 1), (false, 2)] {
+            let (url, server) = fake_server(vec![(200, OK); calls]);
+            let r = run(&Settings { enable_fast_mode: fast, ..settings_for(&url) }, None, None).unwrap();
+            assert!(matches!(r.outcome, RefineOutcome::Text(t) if t == "好"));
+            // 假伺服器收滿次數才會結束；多送一次則會連不上而失敗
+            assert_eq!(server.join().unwrap().len(), calls);
+        }
+    }
 
     #[test]
     fn llm_bare_command() {
