@@ -35,6 +35,8 @@ final class MobileVoicePipeline {
     private(set) var notice: String?
     /// 目前錯誤對應的處理方式；沒有明確對策時為 nil
     private(set) var remedy: Remedy?
+    /// 這次因為沒有 API Key 而輸出原文（使用者沒有主動選僅原文模式），結果旁要提示設定 AI
+    private(set) var isRawForMissingKey = false
 
     /// 單次錄音最長時間；到了自動停止並送出處理（避免忘記停止、記憶體無上限成長）
     @ObservationIgnored var maxRecordingDuration: TimeInterval = 5 * 60
@@ -198,13 +200,16 @@ final class MobileVoicePipeline {
         pendingActionID = nil
         notice = nil
         remedy = nil
+        isRawForMissingKey = false
         rawSavedToHistory = false
         self.source = source
         self.selectedText = selectedText
 
         // ── 前置檢查 ──
         let provider = settingsStore.selectedProvider
-        if settingsStore.isAPIKeyMissing {
+        // 沒有 key 也能口述（輸出原文，見 process()）；但有選取文字時說的是指令，
+        // 直接輸出會蓋掉選取內容，所以仍要先設定 AI 服務
+        if settingsStore.isAPIKeyMissing, !(selectedText ?? "").isEmpty {
             fail(L10n.Errors.noAPIKey(provider.name), remedy: .aiService)
             return
         }
@@ -468,11 +473,13 @@ final class MobileVoicePipeline {
 
     private func process() {
         setProcessing()
-        session.modelName = settingsStore.enableRawTextOnly ? "" : settingsStore.selectedModel
+        isRawForMissingKey = settingsStore.isAPIKeyMissing && (selectedText ?? "").isEmpty
+        session.modelName = settingsStore.enableRawTextOnly || isRawForMissingKey ? "" : settingsStore.selectedModel
         let request = RefineRequest(
             transcript: session.rawTranscript,
             selectedText: selectedText,
-            contextIdentifier: ""
+            contextIdentifier: "",
+            rawTextOnly: isRawForMissingKey
         )
         processingTask = Task { @MainActor [weak self] in
             await self?.runRefine(request)
@@ -503,7 +510,7 @@ final class MobileVoicePipeline {
                 pendingActionID = UUID()
                 session.state = .previewing
                 if source == .keyboard {
-                    bridge.publish(state: .error, errorMessage: "行事曆 / 提醒需回到 Saybit App 確認建立")
+                    bridge.publish(state: .error, errorMessage: "行事曆 / 提醒需回到 Saybit App 確認建立", needsApp: true)
                 }
                 endBackgroundWork()
             case .needsSelection(let hint):
@@ -593,7 +600,10 @@ final class MobileVoicePipeline {
         switch source {
         case .keyboard:
             if publishToKeyboard {
-                bridge.publish(result: text)
+                bridge.publish(
+                    result: text,
+                    notice: isRawForMissingKey ? "已輸入原文。到 Saybit 設定加入 AI 服務，就能自動整理。" : nil
+                )
             } else {
                 bridge.publish(state: .idle, partial: "")
             }
@@ -631,7 +641,7 @@ final class MobileVoicePipeline {
             if let rawTranscript {
                 bridge.publish(errorMessage: message, rawTranscript: rawTranscript)
             } else {
-                bridge.publish(state: .error, errorMessage: message)
+                bridge.publish(state: .error, errorMessage: message, needsApp: remedy != nil)
             }
         }
         playFeedback(.failure)

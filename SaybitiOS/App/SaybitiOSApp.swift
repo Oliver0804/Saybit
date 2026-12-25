@@ -66,6 +66,7 @@ struct SaybitiOSApp: App {
 
     /// saybit://dictate?source=keyboard  — 鍵盤叫醒 App 開始錄音
     /// saybit://dictate                    — 一般開始錄音（小工具 / 捷徑）
+    /// saybit://open                       — 回主畫面（鍵盤的「打開 Saybit」）
     /// saybit://keyboard-setup             — 鍵盤還沒有完整取用時，帶到安裝說明
     private func handleURL(_ url: URL) {
         guard url.scheme == SaybitShared.urlScheme else { return }
@@ -79,6 +80,8 @@ struct SaybitiOSApp: App {
             } else if !services.pipeline.isBusy {
                 services.pipeline.startRecording(source: .app)
             }
+        case SaybitShared.openAppURL.host:
+            selectedTab = .dictation
         case SaybitShared.keyboardSetupURL.host:
             showKeyboardSetup = true
         default:

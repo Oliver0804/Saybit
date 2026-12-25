@@ -157,6 +157,16 @@ struct DictationView: View {
                     }
                     .font(.subheadline)
                 }
+                if pipeline.isRawForMissingKey {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("這是未經 AI 整理的原文。加入 AI 服務後，就能自動去除贅字、補標點；再按「更多動作 › 重新生成」可整理這一段。")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Button("設定 AI 服務", systemImage: "key") { remedySheet = .aiService }
+                            .buttonStyle(.bordered)
+                    }
+                }
                 if session.totalTokens > 0 {
                     Text("\(session.modelName) · \(session.totalTokens) tokens")
                         .font(.caption)

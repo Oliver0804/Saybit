@@ -20,6 +20,9 @@ enum SaybitShared {
     /// 鍵盤叫醒主 App 用的 URL
     static let dictateFromKeyboardURL = URL(string: "saybit://dictate?source=keyboard")!
 
+    /// 回到主畫面處理待確認的動作或錯誤
+    static let openAppURL = URL(string: "saybit://open")!
+
     /// 鍵盤尚未取得完整取用時，帶使用者到主 App 的安裝說明
     static let keyboardSetupURL = URL(string: "saybit://keyboard-setup")!
 }
@@ -49,6 +52,8 @@ struct BridgeResult: Codable, Equatable {
     let createdAt: Date
     /// AI 處理失敗時保留的原始辨識文字：只提供插入，不自動輸入
     var isRaw: Bool? = nil
+    /// 插入後要一併告訴使用者的事（例如沒有 AI 服務，輸入的是原文）
+    var notice: String? = nil
 }
 
 // MARK: - Bridge
@@ -66,6 +71,7 @@ final class KeyboardBridge {
         static let partial = "bridge.partial"
         static let level = "bridge.level"
         static let errorMessage = "bridge.errorMessage"
+        static let errorNeedsApp = "bridge.errorNeedsApp"
         static let result = "bridge.result"
         static let consumedResultID = "bridge.consumedResultID"
         static let command = "bridge.command"
@@ -180,13 +186,15 @@ final class KeyboardBridge {
     var partialText: String { defaults?.string(forKey: Key.partial) ?? "" }
     var audioLevel: Float { defaults?.float(forKey: Key.level) ?? 0 }
     var errorMessage: String? { defaults?.string(forKey: Key.errorMessage) }
+    /// 這個錯誤 / 提示要回主 App 才能處理，鍵盤應提供「打開 Saybit」
+    var errorNeedsApp: Bool { defaults?.bool(forKey: Key.errorNeedsApp) ?? false }
 
     var latestResult: BridgeResult? {
         guard let data = defaults?.data(forKey: Key.result) else { return nil }
         return try? JSONDecoder().decode(BridgeResult.self, from: data)
     }
 
-    func publish(state: BridgeState, partial: String? = nil, errorMessage: String? = nil) {
+    func publish(state: BridgeState, partial: String? = nil, errorMessage: String? = nil, needsApp: Bool = false) {
         stampActivity()
         defaults?.set(state.rawValue, forKey: Key.state)
         if let partial {
@@ -194,6 +202,7 @@ final class KeyboardBridge {
             if partial.isEmpty { defaults?.removeObject(forKey: Key.partial) } else { defaults?.set(partial, forKey: Key.partial) }
         }
         defaults?.set(errorMessage, forKey: Key.errorMessage)
+        defaults?.set(needsApp, forKey: Key.errorNeedsApp)
         DarwinNotificationCenter.post(Notify.state)
     }
 
@@ -204,9 +213,9 @@ final class KeyboardBridge {
         DarwinNotificationCenter.post(Notify.state)
     }
 
-    func publish(result text: String) {
+    func publish(result text: String, notice: String? = nil) {
         stampActivity()
-        let result = BridgeResult(id: UUID(), text: text, createdAt: Date())
+        let result = BridgeResult(id: UUID(), text: text, createdAt: Date(), notice: notice)
         if let data = try? JSONEncoder().encode(result) {
             defaults?.set(data, forKey: Key.result)
         }

@@ -189,7 +189,7 @@ struct OnboardingView: View {
 
     private var ai: some View {
         page(icon: "key.fill", title: Step.ai.title,
-             subtitle: "Saybit 把你說的話轉成文字後，交給 AI 去除贅字、補標點。這需要你自己的 API Key：一串像密碼的字串，代表你在服務商的帳號，只存在這支手機的鑰匙圈。") {
+             subtitle: "Saybit 把你說的話轉成文字後，交給 AI 去除贅字、補標點。這需要你自己的 API Key：一串像密碼的字串，代表你在服務商的帳號，只存在這支手機的鑰匙圈。還沒有也可以先用，會直接輸入辨識原文。") {
             VStack(spacing: 12) {
                 if hasAPIKey {
                     Label("已設定 \(settingsStore.selectedProvider.name)", systemImage: "checkmark.circle.fill")

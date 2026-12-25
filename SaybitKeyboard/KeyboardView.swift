@@ -32,7 +32,7 @@ struct KeyboardView: View {
         case .recording: text = "開始錄音"
         case .processing: text = "AI 整理中"
         case .inserted(let inserted): text = "已輸入：\(inserted)"
-        case .message(let message): text = message
+        case .message(let message, _): text = message
         case .ready, .launching: return
         }
         AccessibilityNotification.Announcement(text).post()
@@ -106,7 +106,14 @@ struct KeyboardView: View {
                 Text("AI 整理中…").foregroundStyle(.secondary)
             case .inserted:
                 Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
-                Text("已輸入").foregroundStyle(.secondary)
+                if let notice = model.insertedNotice {
+                    Text(notice)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Text("已輸入").foregroundStyle(.secondary)
+                }
                 Spacer()
                 Button { model.undoInsert() } label: {
                     Label("復原", systemImage: "arrow.uturn.backward")
@@ -117,7 +124,7 @@ struct KeyboardView: View {
                 }
                 .buttonStyle(.plain)
                 .foregroundStyle(.tint)
-            case .message(let text):
+            case .message(let text, let needsApp):
                 Image(systemName: "exclamationmark.circle.fill").foregroundStyle(.orange)
                 // 錯誤 / 提示通常是一整句操作指示，必須完整看得懂，不能壓成一行
                 Text(text)
@@ -133,6 +140,15 @@ struct KeyboardView: View {
                         .foregroundStyle(.tint)
                         .frame(minWidth: 44, minHeight: 44)
                         .accessibilityHint("插入未經 AI 整理的辨識文字")
+                }
+                if needsApp {
+                    Button("打開 Saybit", action: model.openApp)
+                        .font(.footnote)
+                        .buttonStyle(.plain)
+                        .foregroundStyle(.tint)
+                        .lineLimit(1)
+                        .fixedSize()
+                        .frame(minWidth: 44, minHeight: 44)
                 }
                 Button { model.dismissFailure() } label: {
                     Image(systemName: "xmark")

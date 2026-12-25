@@ -30,12 +30,12 @@ final class MobileSettings: ObservableObject {
         didSet { defaults.set(hasCompletedOnboarding, forKey: "ios.hasCompletedOnboarding") }
     }
 
-    static let sessionMinuteOptions = [3, 5, 15, 30, 60]
+    static let sessionMinuteOptions = [2, 3, 5, 15, 30, 60]
 
     init() {
         autoCopyResult = defaults.object(forKey: "ios.autoCopyResult") as? Bool ?? true
         hapticFeedback = defaults.object(forKey: "ios.hapticFeedback") as? Bool ?? true
-        keyboardSessionMinutes = defaults.object(forKey: "ios.keyboardSessionMinutes") as? Int ?? 5
+        keyboardSessionMinutes = defaults.object(forKey: "ios.keyboardSessionMinutes") as? Int ?? 2
         hasCompletedOnboarding = defaults.bool(forKey: "ios.hasCompletedOnboarding")
     }
 }

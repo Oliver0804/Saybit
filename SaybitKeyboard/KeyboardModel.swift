@@ -14,7 +14,7 @@ final class KeyboardModel {
         case recording
         case processing
         case inserted(String)   // 剛插入的結果（可撤銷）
-        case message(String)    // 錯誤 / 提示
+        case message(String, needsApp: Bool = false)    // 錯誤 / 提示；needsApp = 要回主 App 處理
     }
 
     private(set) var phase: Phase = .ready
@@ -29,6 +29,9 @@ final class KeyboardModel {
     private(set) var returnKeyTitle = "換行"
     /// 不是本實例等到的結果（例如鍵盤重新出現時才發現）：不自動插入，由使用者點按鈕
     private(set) var pendingResult: BridgeResult?
+
+    /// 隨結果附帶的說明，顯示在「已輸入」旁
+    private(set) var insertedNotice: String?
 
     @ObservationIgnored private let fullAccess: () -> Bool
     @ObservationIgnored private let proxy: () -> UITextDocumentProxy?
@@ -159,7 +162,7 @@ final class KeyboardModel {
                 // 本實例發起並等待中的結果 → 自動插入
                 if let result = bridge.takeUnconsumedResult() {
                     pendingResult = nil
-                    insert(result.text)
+                    insert(result.text, notice: result.notice)
                 } else {
                     phase = .ready
                 }
@@ -175,9 +178,9 @@ final class KeyboardModel {
             pendingResult = bridge.unconsumedResult()
             if phase == .recording || phase == .processing || phase == .launching {
                 partialText = ""
-                phase = .message(bridge.errorMessage ?? "發生錯誤")
+                phase = .message(bridge.errorMessage ?? "發生錯誤", needsApp: bridge.errorNeedsApp)
             } else if phase == .ready, let error = bridge.unseenError() {
-                phase = .message(error)
+                phase = .message(error, needsApp: bridge.errorNeedsApp)
             }
         case .idle:
             if phase == .recording || phase == .processing {
@@ -206,7 +209,7 @@ final class KeyboardModel {
         }
         bridge.markConsumed(result)
         bridge.markErrorSeen()
-        insert(result.text)
+        insert(result.text, notice: result.notice)
     }
 
     func dismissPendingResult() {
@@ -243,6 +246,15 @@ final class KeyboardModel {
     /// 沒有完整取用時：打開主 App 的安裝說明。打不開也沒關係，狀態列本身就寫著步驟
     func openSetupGuide() {
         openURL(SaybitShared.keyboardSetupURL) { _ in }
+    }
+
+    /// 提示需要回主 App 處理（確認行事曆、設定 AI 服務）
+    func openApp() {
+        dismissFailure()
+        openURL(SaybitShared.openAppURL) { [weak self] success in
+            guard let self, !success else { return }
+            self.phase = .message("無法開啟 Saybit，請從主畫面打開 Saybit App。")
+        }
     }
 
     func cancelTapped() {
@@ -297,10 +309,11 @@ final class KeyboardModel {
 
     // MARK: - Text Editing
 
-    private func insert(_ text: String) {
+    private func insert(_ text: String, notice: String? = nil) {
         guard let proxy = proxy() else { return }
         proxy.insertText(text)
         lastInsertedText = text
+        insertedNotice = notice
         partialText = ""
         phase = .inserted(text)
     }
