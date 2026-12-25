@@ -30,6 +30,7 @@ struct OnboardingView: View {
     @State private var step: Step = .welcome
     @State private var micStatus = AVAudioApplication.shared.recordPermission
     @State private var speechStatus = SFSpeechRecognizer.authorizationStatus()
+    @State private var keyboardAdded = KeyboardInstallStatus.isAdded
 
     private var hasAPIKey: Bool {
         let provider = settingsStore.selectedProvider
@@ -65,6 +66,7 @@ struct OnboardingView: View {
                 guard phase == .active else { return }
                 micStatus = AVAudioApplication.shared.recordPermission
                 speechStatus = SFSpeechRecognizer.authorizationStatus()
+                keyboardAdded = KeyboardInstallStatus.isAdded
             }
         }
     }
@@ -187,7 +189,7 @@ struct OnboardingView: View {
 
     private var ai: some View {
         page(icon: "key.fill", title: Step.ai.title,
-             subtitle: "Saybit 把你說的話轉成文字後，交給 AI 去除贅字、補標點。這需要你自己的 API Key：一串像密碼的字串，代表你在服務商的帳號，只存在這支手機的鑰匙圈。") {
+             subtitle: "Saybit 把你說的話轉成文字後，交給 AI 去除贅字、補標點。這需要你自己的 API Key：一串像密碼的字串，代表你在服務商的帳號，只存在這支手機的鑰匙圈。還沒有也可以先用，會直接輸入辨識原文。") {
             VStack(spacing: 12) {
                 if hasAPIKey {
                     Label("已設定 \(settingsStore.selectedProvider.name)", systemImage: "checkmark.circle.fill")
@@ -200,6 +202,7 @@ struct OnboardingView: View {
                     }
                     .font(.footnote)
                     .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     if let url = settingsStore.selectedProvider.keyPortalURL {
                         Link("打開 \(settingsStore.selectedProvider.name) 的申請頁面", destination: url)
@@ -216,9 +219,15 @@ struct OnboardingView: View {
     }
 
     private var keyboard: some View {
-        page(icon: "keyboard.badge.waveform", title: Step.keyboard.title,
+        page(icon: "keyboard", title: Step.keyboard.title,
              subtitle: "加入 Saybit 鍵盤後，在訊息、備忘錄、郵件等任何輸入框都能語音輸入。") {
             VStack(alignment: .leading, spacing: 14) {
+                if keyboardAdded {
+                    Label("已加入 Saybit 鍵盤，記得也要開啟「允許完整取用」", systemImage: "checkmark.circle.fill")
+                        .font(.callout)
+                        .foregroundStyle(.green)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 checklistRow("1", "設定 › 一般 › 鍵盤 › 鍵盤 › 新增鍵盤…，選「Saybit」")
                 checklistRow("2", "點進 Saybit，開啟「允許完整取用」——鍵盤要靠這個權限才能和 Saybit App 交換文字")
                 checklistRow("3", "在任何輸入框長按 🌐 切換到 Saybit 鍵盤")
@@ -230,7 +239,7 @@ struct OnboardingView: View {
                 .buttonStyle(.bordered)
                 .controlSize(.large)
                 .frame(maxWidth: .infinity, minHeight: 44)
-                NavigationLink("看完整安裝說明") { KeyboardSetupView() }
+                NavigationLink("看完整說明並試用") { KeyboardSetupView() }
                     .font(.footnote)
                     .frame(maxWidth: .infinity, minHeight: 44)
                 nextButton("下一步", to: .offline)
@@ -329,6 +338,10 @@ private struct OnboardingModelDownloadRow: View {
 
 struct KeyboardSetupView: View {
     @Environment(\.openURL) private var openURL
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var isAdded = KeyboardInstallStatus.isAdded
+    @State private var hasConnected = KeyboardInstallStatus.hasConnected
+    @State private var trialText = ""
 
     private struct Step: Identifiable {
         let id: Int
@@ -346,6 +359,18 @@ struct KeyboardSetupView: View {
 
     var body: some View {
         List {
+            Section {
+                statusRow("加入 Saybit 鍵盤", done: isAdded, pending: "尚未加入")
+                statusRow("允許完整取用", done: hasConnected, pending: "尚未確認")
+                TextField("點這裡，切換到 Saybit 鍵盤試試", text: $trialText, axis: .vertical)
+                    .onChange(of: trialText) { _, _ in refreshStatus() }
+            } header: {
+                Text("目前進度")
+            } footer: {
+                if !hasConnected {
+                    Text("開啟權限後，在上面的輸入框切換到 Saybit 鍵盤一次，就會確認完成。")
+                }
+            }
             Section {
                 ForEach(steps) { step in
                     HStack(alignment: .top, spacing: 14) {
@@ -374,5 +399,33 @@ struct KeyboardSetupView: View {
             }
         }
         .navigationTitle("安裝鍵盤")
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { refreshStatus() }
+        }
+        .task {
+            // 鍵盤在這頁彈出時才會寫入連線紀錄，沒有事件可監聽，停留期間輪詢即可
+            while !Task.isCancelled, !(isAdded && hasConnected) {
+                refreshStatus()
+                try? await Task.sleep(for: .seconds(1))
+            }
+        }
+    }
+
+    private func refreshStatus() {
+        isAdded = KeyboardInstallStatus.isAdded
+        hasConnected = KeyboardInstallStatus.hasConnected
+    }
+
+    private func statusRow(_ title: String, done: Bool, pending: String) -> some View {
+        HStack(spacing: 6) {
+            Text(title)
+            Spacer(minLength: 8)
+            Image(systemName: done ? "checkmark.circle.fill" : "circle.dashed")
+                .accessibilityHidden(true)
+                .foregroundStyle(done ? Color.green : Color.secondary)
+            Text(done ? "完成" : pending)
+                .foregroundStyle(done ? Color.green : Color.secondary)
+        }
+        .accessibilityElement(children: .combine)
     }
 }

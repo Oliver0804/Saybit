@@ -11,6 +11,12 @@ struct DictationView: View {
     @Environment(MobileVoicePipeline.self) private var pipeline
     @State private var copied = false
     @State private var errorCopied = false
+    @State private var remedySheet: RemedySheet?
+
+    private enum RemedySheet: Identifiable {
+        case aiService, speech
+        var id: Self { self }
+    }
 
     private var session: TranscriptionSession { pipeline.session }
 
@@ -19,7 +25,7 @@ struct DictationView: View {
             VStack(spacing: 16) {
                 KeyboardSessionCard()
 
-                if pipeline.source == .keyboard, pipeline.isBusy {
+                if pipeline.source == .keyboard, pipeline.isBusy || session.state == .done {
                     returnToAppBanner
                 }
 
@@ -48,6 +54,21 @@ struct DictationView: View {
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     StyleMenu()
+                }
+            }
+            .sheet(item: $remedySheet) { sheet in
+                NavigationStack {
+                    Group {
+                        switch sheet {
+                        case .aiService: ProviderSettingsView()
+                        case .speech: SpeechSettingsView()
+                        }
+                    }
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("完成") { remedySheet = nil }
+                        }
+                    }
                 }
             }
         }
@@ -136,6 +157,16 @@ struct DictationView: View {
                     }
                     .font(.subheadline)
                 }
+                if pipeline.isRawForMissingKey {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("這是未經 AI 整理的原文。加入 AI 服務後，就能自動去除贅字、補標點；再按「更多動作 › 重新生成」可整理這一段。")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Button("設定 AI 服務", systemImage: "key") { remedySheet = .aiService }
+                            .buttonStyle(.bordered)
+                    }
+                }
                 if session.totalTokens > 0 {
                     Text("\(session.modelName) · \(session.totalTokens) tokens")
                         .font(.caption)
@@ -175,22 +206,49 @@ struct DictationView: View {
                 .font(.subheadline)
             }
             HStack(spacing: 12) {
+                remedyButton
                 if session.lastErrorContext != nil {
                     Button("重試", systemImage: "arrow.clockwise") { pipeline.retryLastAction() }
                         .buttonStyle(.borderedProminent)
                 }
-                Button(errorCopied ? "已複製" : "複製訊息",
-                       systemImage: errorCopied ? "checkmark" : "doc.on.doc") {
-                    UIPasteboard.general.string = message
-                    errorCopied = true
-                    Task {
-                        try? await Task.sleep(for: .seconds(1.5))
-                        errorCopied = false
+                if pipeline.canUseRawTranscript {
+                    Button("直接用原文", systemImage: "text.quote") { pipeline.useRawTranscript() }
+                        .buttonStyle(.bordered)
+                } else {
+                    Button(errorCopied ? "已複製" : "複製訊息",
+                           systemImage: errorCopied ? "checkmark" : "doc.on.doc") {
+                        UIPasteboard.general.string = message
+                        errorCopied = true
+                        Task {
+                            try? await Task.sleep(for: .seconds(1.5))
+                            errorCopied = false
+                        }
                     }
+                    .buttonStyle(.bordered)
                 }
-                .buttonStyle(.bordered)
             }
             .frame(minHeight: 44)
+        }
+    }
+
+    @ViewBuilder
+    private var remedyButton: some View {
+        switch pipeline.remedy {
+        case .aiService:
+            Button("設定 AI 服務", systemImage: "key") { remedySheet = .aiService }
+                .buttonStyle(.borderedProminent)
+        case .speech:
+            Button("語音辨識設定", systemImage: "waveform") { remedySheet = .speech }
+                .buttonStyle(.borderedProminent)
+        case .systemSettings:
+            Button("打開系統設定", systemImage: "gear") {
+                if let url = URL(string: UIApplication.openSettingsURLString) {
+                    UIApplication.shared.open(url)
+                }
+            }
+            .buttonStyle(.borderedProminent)
+        case nil:
+            EmptyView()
         }
     }
 
@@ -223,7 +281,7 @@ struct DictationView: View {
             Image(systemName: "arrow.uturn.backward.circle.fill")
                 .font(.title2)
             VStack(alignment: .leading, spacing: 2) {
-                Text("說完後可直接回到剛剛的 App")
+                Text(session.state == .done ? "整理好了，回到剛剛的 App 就會輸入" : "開始說話，現在就可以回到剛剛的 App")
                     .font(.subheadline.weight(.semibold))
                 Text("點左上角「◀︎ 返回」或在底部橫條向右滑，結果會由 Saybit 鍵盤輸入；若沒有自動輸入，點鍵盤上的「插入剛才的結果」。")
                     .font(.caption)
@@ -386,12 +444,61 @@ struct MicButton: View {
 
 struct KeyboardSessionCard: View {
     @Environment(MobileVoicePipeline.self) private var pipeline
-    @EnvironmentObject private var mobileSettings: MobileSettings
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var keyboardAdded = KeyboardInstallStatus.isAdded
+    @State private var showSetup = false
 
     var body: some View {
-        let ks = pipeline.keyboardSession
+        Group {
+            if keyboardAdded || pipeline.keyboardSession.isActive {
+                sessionCard
+            } else {
+                setupCard
+            }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { keyboardAdded = KeyboardInstallStatus.isAdded }
+        }
+        .sheet(isPresented: $showSetup) {
+            NavigationStack {
+                KeyboardSetupView()
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("完成") { showSetup = false }
+                        }
+                    }
+            }
+        }
+    }
+
+    /// 還沒加入鍵盤時，「啟動待命」沒有意義，改為引導安裝
+    private var setupCard: some View {
         HStack(spacing: 12) {
-            Image(systemName: ks.isActive ? "keyboard.badge.waveform.fill" : "keyboard")
+            Image(systemName: "keyboard")
+                .font(.title2)
+                .foregroundStyle(.tint)
+                .frame(width: 32)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("加入 Saybit 鍵盤")
+                    .font(.subheadline.weight(.semibold))
+                Text("在訊息、郵件等任何 App 直接用說的輸入")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 8)
+            Button("設定") { showSetup = true }
+                .buttonStyle(.bordered)
+                .frame(minHeight: 44)
+                .accessibilityLabel("設定 Saybit 鍵盤")
+        }
+        .padding(12)
+        .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    private var sessionCard: some View {
+        let ks = pipeline.keyboardSession
+        return HStack(spacing: 12) {
+            Image(systemName: ks.isActive ? "keyboard.fill" : "keyboard")
                 .font(.title2)
                 .foregroundStyle(ks.isActive ? Color.green : Color.secondary)
                 .frame(width: 32)
@@ -416,7 +523,7 @@ struct KeyboardSessionCard: View {
                     ks.deactivate()
                     ks.clearError()
                 } else {
-                    ks.activate(minutes: mobileSettings.keyboardSessionMinutes)
+                    Task { await pipeline.activateKeyboardSession() }
                 }
             }
             .buttonStyle(.bordered)

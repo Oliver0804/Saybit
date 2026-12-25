@@ -59,6 +59,19 @@ class SettingsStore: ObservableObject {
                 requiresAPIKey: false
             )
         }
+        // Ollama：iPhone 上沒有本機服務，必須能指定 Mac 的區網位址；空白則維持預設 localhost
+        if provider.id == "ollama", !ollamaBaseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return LLMProvider(
+                id: provider.id,
+                name: provider.name,
+                baseURL: Self.normalizeLMStudioURL(ollamaBaseURL),
+                extraHeaders: provider.extraHeaders,
+                keyPlaceholder: provider.keyPlaceholder,
+                modelHint: provider.modelHint,
+                isBuiltIn: provider.isBuiltIn,
+                requiresAPIKey: false
+            )
+        }
         return provider
     }
 
@@ -254,6 +267,11 @@ class SettingsStore: ObservableObject {
 
     @Published var lmStudioBaseURL: String {
         didSet { UserDefaults.standard.set(lmStudioBaseURL, forKey: "lmStudioBaseURL") }
+    }
+
+    /// 自訂的 Ollama 位址；空字串 = 使用內建的 localhost:11434
+    @Published var ollamaBaseURL: String {
+        didSet { UserDefaults.standard.set(ollamaBaseURL, forKey: "ollamaBaseURL") }
     }
 
     // MARK: - STT Engine
@@ -497,6 +515,7 @@ class SettingsStore: ObservableObject {
         self.silenceTimeout = defaults.object(forKey: "silenceTimeout") as? Double ?? 2.0
         self.enableAutoStop = defaults.object(forKey: "enableAutoStop") as? Bool ?? true
         self.lmStudioBaseURL = defaults.string(forKey: "lmStudioBaseURL") ?? "http://localhost:1234"
+        self.ollamaBaseURL = defaults.string(forKey: "ollamaBaseURL") ?? ""
         self.sttEngine = STTEngine(rawValue: defaults.string(forKey: "sttEngine") ?? "") ?? .appleSpeech
         self.whisperModel = defaults.string(forKey: "whisperModel") ?? "whisper-1"
         self.injectionMode = InjectionMode(rawValue: defaults.string(forKey: "injectionMode") ?? "") ?? .paste

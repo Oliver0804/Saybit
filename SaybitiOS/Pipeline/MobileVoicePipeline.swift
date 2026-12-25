@@ -7,6 +7,7 @@
 //    → 結果：App 內顯示 + 自動複製；若由鍵盤發起則透過 KeyboardBridge 回傳給鍵盤插字。
 //
 
+import AVFoundation
 import Foundation
 import Observation
 import Speech
@@ -20,11 +21,22 @@ final class MobileVoicePipeline {
         case shortcut
     }
 
+    /// 錯誤發生時，使用者能立刻處理的下一步（主畫面錯誤卡片的按鈕）
+    enum Remedy {
+        case aiService
+        case speech
+        case systemSettings
+    }
+
     let session = TranscriptionSession()
     let keyboardSession = KeyboardSessionController()
     private(set) var source: Source = .app
     /// 非錯誤的提示（自動停止錄音、被中斷等），顯示在主畫面，使用者可關閉
     private(set) var notice: String?
+    /// 目前錯誤對應的處理方式；沒有明確對策時為 nil
+    private(set) var remedy: Remedy?
+    /// 這次因為沒有 API Key 而輸出原文（使用者沒有主動選僅原文模式），結果旁要提示設定 AI
+    private(set) var isRawForMissingKey = false
 
     /// 單次錄音最長時間；到了自動停止並送出處理（避免忘記停止、記憶體無上限成長）
     @ObservationIgnored var maxRecordingDuration: TimeInterval = 5 * 60
@@ -43,6 +55,7 @@ final class MobileVoicePipeline {
 
     @ObservationIgnored private var transcriptObserveTask: Task<Void, Never>?
     @ObservationIgnored private var processingTask: Task<Void, Never>?
+    @ObservationIgnored private var permissionTask: Task<Void, Never>?
     @ObservationIgnored private var lastHandledCommandID: String?
     @ObservationIgnored private var commandObserver: UUID?
     @ObservationIgnored private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
@@ -52,6 +65,8 @@ final class MobileVoicePipeline {
     @ObservationIgnored private var pendingActionID: UUID?
     /// 錄音時使用者在鍵盤選取的文字（edit 模式：翻譯 / 改寫選取內容）
     @ObservationIgnored private var selectedText: String?
+    /// 本次錄音的原文已因 AI 失敗存進歷史，重試再失敗時不重複存
+    @ObservationIgnored private var rawSavedToHistory = false
 
     init(settingsStore: SettingsStore, mobileSettings: MobileSettings) {
         self.settingsStore = settingsStore
@@ -65,6 +80,10 @@ final class MobileVoicePipeline {
 
         // 冷啟動時把既有指令視為已處理，避免執行鍵盤很久以前送的指令
         lastHandledCommandID = bridge.currentCommandID()
+        // 上次在錄音 / 處理中被系統回收：清掉殘留狀態，鍵盤才不會一直顯示「聆聽中」
+        if bridge.state == .recording || bridge.state == .processing {
+            bridge.publish(state: .idle, partial: "")
+        }
         commandObserver = DarwinNotificationCenter.shared.addObserver(KeyboardBridge.Notify.command) { [weak self] in
             MainActor.assumeIsolated { self?.handleBridgeCommand() }
         }
@@ -92,6 +111,10 @@ final class MobileVoicePipeline {
         log.info("收到鍵盤指令: \(command.rawValue)", category: "Bridge")
         switch command {
         case .start:
+            guard mobileSettings.hasCompletedOnboarding else {
+                publishOnboardingRequired()
+                return
+            }
             startRecording(source: .keyboard, selectedText: selected)
         case .stop:
             stopRecordingAndProcess()
@@ -111,9 +134,52 @@ final class MobileVoicePipeline {
         }
         // 標記為已處理，避免 Darwin 通知再觸發一次
         lastHandledCommandID = start.id
-        keyboardSession.activate(minutes: mobileSettings.keyboardSessionMinutes)
-        if !isBusy {
-            startRecording(source: .keyboard, selectedText: start.selectedText)
+        guard mobileSettings.hasCompletedOnboarding else {
+            publishOnboardingRequired()
+            return
+        }
+        Task { @MainActor in
+            await activateKeyboardSession()
+            if !isBusy {
+                startRecording(source: .keyboard, selectedText: start.selectedText)
+            }
+        }
+    }
+
+    /// 新手引導還沒完成時畫面上沒有錄音狀態，不能悄悄開始錄
+    private func publishOnboardingRequired() {
+        bridge.publish(state: .error, errorMessage: "請先在 Saybit App 完成設定，再使用鍵盤語音輸入。")
+    }
+
+    /// 啟動鍵盤待命；還沒問過權限就先詢問
+    @discardableResult
+    func activateKeyboardSession() async -> Bool {
+        await requestPendingPermissions()
+        return keyboardSession.activate(minutes: mobileSettings.keyboardSessionMinutes)
+    }
+
+    // MARK: - Permissions
+
+    /// 還有權限「從未詢問過」。這時系統設定裡沒有開關可開，只能由 App 跳出詢問
+    private var hasPendingPermission: Bool {
+        switch AVAudioApplication.shared.recordPermission {
+        case .undetermined: true
+        case .granted:
+            settingsStore.sttEngine == .appleSpeech && SFSpeechRecognizer.authorizationStatus() == .notDetermined
+        default: false
+        }
+    }
+
+    private func requestPendingPermissions() async {
+        // 背景中無法跳出系統詢問
+        guard UIApplication.shared.applicationState != .background else { return }
+        if AVAudioApplication.shared.recordPermission == .undetermined {
+            _ = await AudioSessionManager.requestMicrophonePermission()
+        }
+        if hasPendingPermission {
+            await withCheckedContinuation { continuation in
+                SFSpeechRecognizer.requestAuthorization { _ in continuation.resume() }
+            }
         }
     }
 
@@ -128,31 +194,46 @@ final class MobileVoicePipeline {
     }
 
     func startRecording(source: Source, selectedText: String? = nil) {
-        guard !isBusy else { return }
+        guard !isBusy, permissionTask == nil else { return }
         processingTask?.cancel()
         modelUnloadTask?.cancel()
         pendingActionID = nil
         notice = nil
+        remedy = nil
+        isRawForMissingKey = false
+        rawSavedToHistory = false
         self.source = source
         self.selectedText = selectedText
 
         // ── 前置檢查 ──
         let provider = settingsStore.selectedProvider
-        if settingsStore.isAPIKeyMissing {
-            fail(L10n.Errors.noAPIKey(provider.name))
+        // 沒有 key 也能口述（輸出原文，見 process()）；但有選取文字時說的是指令，
+        // 直接輸出會蓋掉選取內容，所以仍要先設定 AI 服務
+        if settingsStore.isAPIKeyMissing, !(selectedText ?? "").isEmpty {
+            fail(L10n.Errors.noAPIKey(provider.name), remedy: .aiService)
             return
         }
         if settingsStore.sttEngine == .whisperAPI,
            (KeychainHelper.loadAPIKey(for: "whisper_api") ?? "").isEmpty {
-            fail(L10n.Errors.noWhisperKey)
+            fail(L10n.Errors.noWhisperKey, remedy: .speech)
             return
         }
         if settingsStore.sttEngine == .sherpaSenseVoice, !SherpaModelManager.shared.isInstalled {
-            fail(SherpaSTTError.modelMissing.localizedDescription)
+            fail(SherpaSTTError.modelMissing.localizedDescription, remedy: .speech)
+            return
+        }
+        // 略過新手引導的人第一次按麥克風時才詢問，答完直接接著錄
+        if hasPendingPermission, UIApplication.shared.applicationState != .background {
+            permissionTask = Task { @MainActor [weak self] in
+                await self?.requestPendingPermissions()
+                guard let self else { return }
+                self.permissionTask = nil
+                self.startRecording(source: source, selectedText: selectedText)
+            }
             return
         }
         guard AudioSessionManager.isMicrophoneAuthorized else {
-            fail("尚未允許麥克風權限，請到「設定 › Saybit」開啟")
+            fail("尚未允許麥克風權限，請到系統設定開啟 Saybit 的「麥克風」。", remedy: .systemSettings)
             return
         }
 
@@ -189,7 +270,15 @@ final class MobileVoicePipeline {
             }
         } catch {
             log.error("語音辨識啟動失敗: \(error.localizedDescription)", category: "STT")
-            fail(error.localizedDescription)
+            switch error {
+            case SpeechRecognizer.RecognizerError.notAuthorized:
+                fail("尚未允許語音辨識權限。請到系統設定開啟 Saybit 的「語音辨識」，或改用離線的 SenseVoice。",
+                     remedy: .systemSettings)
+            case SpeechRecognizer.RecognizerError.notAvailable:
+                fail("Apple 語音辨識目前無法使用。請確認網路，或改用其他辨識引擎。", remedy: .speech)
+            default:
+                fail(error.localizedDescription)
+            }
             return
         }
 
@@ -384,11 +473,13 @@ final class MobileVoicePipeline {
 
     private func process() {
         setProcessing()
-        session.modelName = settingsStore.enableRawTextOnly ? "" : settingsStore.selectedModel
+        isRawForMissingKey = settingsStore.isAPIKeyMissing && (selectedText ?? "").isEmpty
+        session.modelName = settingsStore.enableRawTextOnly || isRawForMissingKey ? "" : settingsStore.selectedModel
         let request = RefineRequest(
             transcript: session.rawTranscript,
             selectedText: selectedText,
-            contextIdentifier: ""
+            contextIdentifier: "",
+            rawTextOnly: isRawForMissingKey
         )
         processingTask = Task { @MainActor [weak self] in
             await self?.runRefine(request)
@@ -419,7 +510,7 @@ final class MobileVoicePipeline {
                 pendingActionID = UUID()
                 session.state = .previewing
                 if source == .keyboard {
-                    bridge.publish(state: .error, errorMessage: "行事曆 / 提醒需回到 Saybit App 確認建立")
+                    bridge.publish(state: .error, errorMessage: "行事曆 / 提醒需回到 Saybit App 確認建立", needsApp: true)
                 }
                 endBackgroundWork()
             case .needsSelection(let hint):
@@ -438,16 +529,51 @@ final class MobileVoicePipeline {
         case RefinerError.actionFailed(let msg):
             fail(msg)
         case RefinerError.emptyResponse:
-            fail(L10n.Errors.llmNoResponse)
+            failKeepingTranscript(L10n.Errors.llmNoResponse, request: request)
         default:
             let msg = TextRefiner.friendlyErrorMessage(error)
             log.error("LLM 錯誤: \(msg) (\(error))", category: "LLM")
-            session.lastErrorContext = ErrorContext(
-                transcript: request.transcript,
-                selectedText: request.selectedText,
-                appContext: session.appContext
+            failKeepingTranscript(msg, request: request)
+        }
+    }
+
+    /// AI 失敗不該讓使用者白講一次：保留原文供重試 / 直接使用，並先存進歷史。
+    /// 有選取文字時辨識內容是「指令」而不是要輸入的文字，插進去會蓋掉選取範圍，所以不提供原文。
+    private func failKeepingTranscript(_ message: String, request: RefineRequest) {
+        session.lastErrorContext = ErrorContext(
+            transcript: request.transcript,
+            selectedText: request.selectedText,
+            appContext: session.appContext
+        )
+        guard canUseRawTranscript else {
+            fail(message)
+            return
+        }
+        if !rawSavedToHistory {
+            rawSavedToHistory = true
+            records.saveTranscription(
+                rawTranscript: request.transcript, processedText: request.transcript,
+                appName: session.appContext.appName, durationSec: session.duration, modelName: "",
+                promptTokens: 0, completionTokens: 0, totalTokens: 0
             )
-            fail(msg)
+        }
+        fail(message, rawTranscript: request.transcript)
+    }
+
+    /// 目前的錯誤是否還有可直接使用的原始辨識文字
+    var canUseRawTranscript: Bool {
+        guard let context = session.lastErrorContext else { return false }
+        return !context.transcript.isEmpty && (context.selectedText ?? "").isEmpty
+    }
+
+    /// 放棄 AI 整理，直接把原文當結果
+    func useRawTranscript() {
+        guard canUseRawTranscript, !isBusy, let context = session.lastErrorContext else { return }
+        session.lastErrorContext = nil
+        session.processedText = context.transcript
+        session.state = .done
+        if source != .keyboard, mobileSettings.autoCopyResult {
+            UIPasteboard.general.string = context.transcript
         }
     }
 
@@ -474,7 +600,10 @@ final class MobileVoicePipeline {
         switch source {
         case .keyboard:
             if publishToKeyboard {
-                bridge.publish(result: text)
+                bridge.publish(
+                    result: text,
+                    notice: isRawForMissingKey ? "已輸入原文。到 Saybit 設定加入 AI 服務，就能自動整理。" : nil
+                )
             } else {
                 bridge.publish(state: .idle, partial: "")
             }
@@ -492,20 +621,28 @@ final class MobileVoicePipeline {
     private func finishEmpty() {
         log.info("轉錄為空，跳過 LLM", category: "Pipeline")
         session.state = .idle
+        // 中斷 / 達上限已有更明確的說明，不覆蓋
+        if notice == nil { notice = "沒有聽到說話內容，請靠近麥克風再試一次。" }
+        playFeedback(.failure)
         if source == .keyboard {
             bridge.clearContent()
-            bridge.publish(state: .idle, partial: "")
+            bridge.publish(state: .error, partial: "", errorMessage: "沒有聽到說話內容，請靠近麥克風再試一次。")
         }
         releaseEngineIfIdle()
         endBackgroundWork()
     }
 
-    private func fail(_ message: String) {
+    private func fail(_ message: String, remedy: Remedy? = nil, rawTranscript: String? = nil) {
+        self.remedy = remedy
         log.error(message, category: "Pipeline")
         session.state = .error(message)
         if source == .keyboard {
             bridge.clearContent()
-            bridge.publish(state: .error, errorMessage: message)
+            if let rawTranscript {
+                bridge.publish(errorMessage: message, rawTranscript: rawTranscript)
+            } else {
+                bridge.publish(state: .error, errorMessage: message, needsApp: remedy != nil)
+            }
         }
         playFeedback(.failure)
         releaseEngineIfIdle()
@@ -520,6 +657,7 @@ final class MobileVoicePipeline {
         session.rawTranscript = ctx.transcript
         selectedText = ctx.selectedText
         session.lastErrorContext = nil
+        remedy = nil
         beginBackgroundWork()
         process()
     }

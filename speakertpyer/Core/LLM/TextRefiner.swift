@@ -21,6 +21,8 @@ struct RefineRequest {
     var modeInstructions: String? = nil
     /// 螢幕上可見的文字（OCR），給 AI 參考人名、專有名詞、回覆對象
     var screenContext: String? = nil
+    /// 只有這次走僅原文（例如 iOS 還沒設定 API Key），不改動使用者的設定
+    var rawTextOnly: Bool = false
 }
 
 /// 處理結果
@@ -90,7 +92,7 @@ final class TextRefiner {
             log.sensitive("字典替換: \(request.transcript.prefix(60)) → \(transcript.prefix(60))", category: "LLM", level: .info)
         }
         // ── 僅原文模式：不呼叫 LLM，也不碰服務商設定與 API Key ──
-        if settingsStore.enableRawTextOnly {
+        if settingsStore.enableRawTextOnly || request.rawTextOnly {
             try Task.checkCancellation()
             log.info("僅原文模式，不呼叫 LLM", category: "LLM")
             lastUnhandledTranscript = nil

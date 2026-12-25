@@ -42,6 +42,12 @@ final class KeyboardSessionController {
             return true
         }
 
+        // 沒有權限時 engine 仍可能「啟動成功」但收不到聲音，不能假裝待命中
+        guard AudioSessionManager.isMicrophoneAuthorized else {
+            lastError = "尚未允許麥克風權限，鍵盤待命沒有開啟。請到系統設定開啟 Saybit 的麥克風。"
+            return false
+        }
+
         SharedAudioEngine.shared.start()
         guard SharedAudioEngine.shared.isRunning else {
             log.error("鍵盤 session 啟動失敗：audio engine 無法啟動", category: "KeyboardSession")

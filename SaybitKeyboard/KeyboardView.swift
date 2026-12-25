@@ -8,12 +8,11 @@ import UIKit
 
 struct KeyboardView: View {
     @Bindable var model: KeyboardModel
-    let needsGlobe: Bool
     let globeAction: (UIView, UIEvent) -> Void
 
     var body: some View {
         VStack(spacing: 10) {
-            statusBar
+            if model.hasFullAccess { statusBar } else { fullAccessGuide }
             micRow
             bottomRow
         }
@@ -21,6 +20,47 @@ struct KeyboardView: View {
         .padding(.top, 8)
         .padding(.bottom, 6)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        // 鍵盤高度固定，再大的字會把按鍵擠出畫面
+        .dynamicTypeSize(...DynamicTypeSize.xxLarge)
+        .onChange(of: model.phase) { _, phase in announce(phase) }
+    }
+
+    /// VoiceOver 使用者看不到狀態列變化，重要轉折要唸出來
+    private func announce(_ phase: KeyboardModel.Phase) {
+        let text: String
+        switch phase {
+        case .recording: text = "開始錄音"
+        case .processing: text = "AI 整理中"
+        case .inserted(let inserted): text = "已輸入：\(inserted)"
+        case .message(let message, _): text = message
+        case .ready, .launching: return
+        }
+        AccessibilityNotification.Announcement(text).post()
+    }
+
+    // MARK: - Full Access
+
+    /// 沒有完整取用就無法錄音：常駐顯示，不能關掉後變成「按麥克風開始說話」
+    private var fullAccessGuide: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "lock.fill").foregroundStyle(.orange)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("開啟「允許完整取用」才能語音輸入")
+                    .font(.footnote.weight(.semibold))
+                Text("設定 › 一般 › 鍵盤 › 鍵盤 › Saybit")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+            Button("看說明", action: model.openSetupGuide)
+                .font(.footnote)
+                .buttonStyle(.plain)
+                .foregroundStyle(.tint)
+                .frame(minWidth: 44, minHeight: 44)
+        }
+        .frame(minHeight: 44)
+        .padding(.horizontal, 6)
     }
 
     // MARK: - Status
@@ -30,7 +70,8 @@ struct KeyboardView: View {
             switch model.phase {
             case .ready where model.pendingResult != nil:
                 Button { model.insertPendingResult() } label: {
-                    Label("插入剛才的結果", systemImage: "text.insert")
+                    Label(model.pendingResult?.isRaw == true ? "插入原文（未經 AI 整理）" : "插入剛才的結果",
+                          systemImage: "text.insert")
                         .font(.footnote)
                         .padding(.horizontal, 10)
                         .frame(minHeight: 44)
@@ -50,7 +91,7 @@ struct KeyboardView: View {
             case .ready:
                 Image(systemName: model.sessionAlive ? "dot.radiowaves.left.and.right" : "mic")
                     .foregroundStyle(model.sessionAlive ? .green : .secondary)
-                Text(model.sessionAlive ? "待命中，按麥克風直接說話" : "按麥克風開始說話")
+                Text(readyText)
                     .foregroundStyle(.secondary)
             case .launching:
                 ProgressView().controlSize(.small)
@@ -65,7 +106,14 @@ struct KeyboardView: View {
                 Text("AI 整理中…").foregroundStyle(.secondary)
             case .inserted:
                 Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
-                Text("已輸入").foregroundStyle(.secondary)
+                if let notice = model.insertedNotice {
+                    Text(notice)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Text("已輸入").foregroundStyle(.secondary)
+                }
                 Spacer()
                 Button { model.undoInsert() } label: {
                     Label("復原", systemImage: "arrow.uturn.backward")
@@ -76,7 +124,7 @@ struct KeyboardView: View {
                 }
                 .buttonStyle(.plain)
                 .foregroundStyle(.tint)
-            case .message(let text):
+            case .message(let text, let needsApp):
                 Image(systemName: "exclamationmark.circle.fill").foregroundStyle(.orange)
                 // 錯誤 / 提示通常是一整句操作指示，必須完整看得懂，不能壓成一行
                 Text(text)
@@ -85,7 +133,24 @@ struct KeyboardView: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .multilineTextAlignment(.leading)
                 Spacer(minLength: 0)
-                Button { model.dismissMessage() } label: {
+                if model.pendingResult?.isRaw == true {
+                    Button("插入原文", action: model.insertPendingResult)
+                        .font(.footnote)
+                        .buttonStyle(.plain)
+                        .foregroundStyle(.tint)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .accessibilityHint("插入未經 AI 整理的辨識文字")
+                }
+                if needsApp {
+                    Button("打開 Saybit", action: model.openApp)
+                        .font(.footnote)
+                        .buttonStyle(.plain)
+                        .foregroundStyle(.tint)
+                        .lineLimit(1)
+                        .fixedSize()
+                        .frame(minWidth: 44, minHeight: 44)
+                }
+                Button { model.dismissFailure() } label: {
                     Image(systemName: "xmark")
                         .frame(width: 44, height: 44)
                         .contentShape(Rectangle())
@@ -94,10 +159,9 @@ struct KeyboardView: View {
                 .foregroundStyle(.secondary)
                 .accessibilityLabel("關閉提示")
             }
-            Spacer(minLength: 0)
         }
         .font(.subheadline)
-        .frame(minHeight: 44)
+        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
         .padding(.horizontal, 6)
     }
 
@@ -106,40 +170,53 @@ struct KeyboardView: View {
     private var isRecording: Bool { model.phase == .recording }
     private var isBusy: Bool { model.phase == .processing || model.phase == .launching }
 
+    private var readyText: String {
+        guard model.sessionAlive else { return "按麥克風開始說話" }
+        guard let minutes = model.sessionMinutesLeft else { return "待命中，按麥克風直接說話" }
+        return "待命中（剩 \(minutes) 分鐘），直接說話"
+    }
+
+    private var micColor: Color {
+        guard model.hasFullAccess else { return .gray }
+        return isRecording ? .red : .accentColor
+    }
+
+    private var micIcon: String {
+        guard model.hasFullAccess else { return "mic.slash.fill" }
+        return isRecording ? "stop.fill" : "mic.fill"
+    }
+
     private var micAccessibilityLabel: String {
+        guard model.hasFullAccess else { return "語音輸入尚未啟用，查看說明" }
         switch model.phase {
-        case .recording: "停止並輸入"
-        case .launching: "正在啟動 Saybit"
-        case .processing: "AI 整理中"
-        default: "開始語音輸入"
+        case .recording: return "停止並輸入"
+        case .launching: return "正在啟動 Saybit"
+        case .processing: return "AI 整理中"
+        default: return "開始語音輸入"
         }
     }
 
     private var micRow: some View {
-        HStack {
-            KeyButton(width: 64) {
-                model.insertCharacter("，")
-            } label: { Text("，") }
-            KeyButton(width: 64) {
-                model.insertCharacter("。")
-            } label: { Text("。") }
+        HStack(spacing: 6) {
+            punctuationKey("，", name: "逗號")
+            punctuationKey("。", name: "句號")
 
-            Spacer()
+            Spacer(minLength: 0)
 
             Button(action: model.micTapped) {
                 ZStack {
                     Circle()
-                        .fill(isRecording ? Color.red.opacity(0.2) : Color.accentColor.opacity(0.15))
+                        .fill(micColor.opacity(isRecording ? 0.2 : 0.15))
                         .frame(width: 96, height: 96)
                         .scaleEffect(isRecording ? 1 + CGFloat(min(model.level, 1)) * 0.3 : 1)
                         .animation(.easeOut(duration: 0.15), value: model.level)
                     Circle()
-                        .fill(isRecording ? Color.red : Color.accentColor)
+                        .fill(micColor)
                         .frame(width: 72, height: 72)
                     if isBusy {
                         ProgressView().tint(.white)
                     } else {
-                        Image(systemName: isRecording ? "stop.fill" : "mic.fill")
+                        Image(systemName: micIcon)
                             .font(.system(size: 28, weight: .semibold))
                             .foregroundStyle(.white)
                     }
@@ -148,29 +225,32 @@ struct KeyboardView: View {
             .buttonStyle(.plain)
             .accessibilityLabel(micAccessibilityLabel)
 
-            Spacer()
+            Spacer(minLength: 0)
 
-            KeyButton(width: 64) {
-                model.insertCharacter("？")
-            } label: { Text("？") }
+            punctuationKey("？", name: "問號")
             if isRecording || isBusy {
-                KeyButton(width: 64) {
-                    model.cancelTapped()
-                } label: { Image(systemName: "xmark") }
+                KeyButton(action: model.cancelTapped) { Image(systemName: "xmark") }
+                    .frame(maxWidth: 64)
+                    .accessibilityLabel("取消語音輸入")
             } else {
-                KeyButton(width: 64) {
-                    model.insertCharacter("！")
-                } label: { Text("！") }
+                punctuationKey("！", name: "驚嘆號")
             }
         }
         .frame(height: 104)
+    }
+
+    /// 寬度隨螢幕縮放（上限 64）：四顆固定 64pt 加上麥克風會超過 iPhone 的寬度，吃掉左右邊距
+    private func punctuationKey(_ character: String, name: String) -> some View {
+        KeyButton { model.insertCharacter(character) } label: { Text(character) }
+            .frame(maxWidth: 64)
+            .accessibilityLabel(name)
     }
 
     // MARK: - Bottom Row
 
     private var bottomRow: some View {
         HStack(spacing: 6) {
-            if needsGlobe {
+            if model.needsGlobe {
                 GlobeKey(action: globeAction)
                     .frame(width: 44, height: 44)
                     .background(Color(.systemGray4), in: RoundedRectangle(cornerRadius: 8))
@@ -244,8 +324,10 @@ struct RepeatingKey<Label: View>: View {
                     repeatTask = nil
                 }
             }
+            .onDisappear { repeatTask?.cancel() }
             .accessibilityLabel("刪除")
             .accessibilityAddTraits(.isButton)
+            .accessibilityAction { action() }
     }
 }
 

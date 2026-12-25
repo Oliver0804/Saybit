@@ -63,6 +63,33 @@ struct ProcessingModeTests {
         #expect(CountingServer.count == 0)
     }
 
+    /// iOS 沒有 API Key 時：設定沒開僅原文，但單次請求走同一條路徑
+    @Test func rawRequestNeverCallsProvider() async throws {
+        let store = SettingsStore()
+        store.selectedProviderID = "openrouter"
+        store.enableRawTextOnly = false
+        CountingServer.count = 0
+        let refiner = TextRefiner(settingsStore: store, llmClient: OpenRouterClient(protocolClasses: [CountingServer.self]))
+        let outcome = try await refiner.refine(
+            RefineRequest(transcript: "明天開會", selectedText: nil, contextIdentifier: "", rawTextOnly: true),
+            onPartial: { _ in }, onUsage: { _ in }
+        )
+        guard case .text(let text) = outcome else { Issue.record("應回傳文字"); return }
+        #expect(text == "明天開會")
+        #expect(CountingServer.count == 0)
+        #expect(!store.enableRawTextOnly)
+    }
+
+    @Test func ollamaUsesItsOwnBaseURL() {
+        let store = SettingsStore()
+        store.selectedProviderID = "ollama"
+        store.lmStudioBaseURL = "http://192.168.1.10:1234"
+        store.ollamaBaseURL = ""
+        #expect(store.selectedProvider.baseURL == "http://localhost:11434/v1/chat/completions")
+        store.ollamaBaseURL = "http://192.168.1.20:11434/"
+        #expect(store.selectedProvider.baseURL == "http://192.168.1.20:11434/v1/chat/completions")
+    }
+
     @Test func rawTextOnlyNeedsNoKey() {
         let store = SettingsStore()
         store.selectedProviderID = "openrouter"
