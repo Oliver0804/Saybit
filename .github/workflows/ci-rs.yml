@@ -8,7 +8,7 @@ on:
       - 'saybit-rs/**'
       - '.github/workflows/ci-rs.yml'
   pull_request:
-    branches: [main]
+    branches: [main, feat/desktop-parity]
     paths:
       - 'saybit-rs/**'
       - '.github/workflows/ci-rs.yml'
