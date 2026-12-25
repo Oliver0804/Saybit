@@ -275,7 +275,14 @@ enum L10n {
         // Sheet
         static var addCustomTitle: String { d("新增自訂端點", "新增自定端点", "Add Custom Endpoint", "カスタムエンドポイントを追加") }
         static var nameHint: String { d("名稱（如 Ollama）", "名称（如 Ollama）", "Name (e.g. Ollama)", "名前（例：Ollama）") }
-        static var baseURLHint: String { d("Base URL（如 http://localhost:11434/v1/chat/completions）", "Base URL（如 http://localhost:11434/v1/chat/completions）", "Base URL (e.g. http://localhost:11434/v1/chat/completions)", "Base URL（例：http://localhost:11434/v1/chat/completions）") }
+        static var baseURLHint: String { d("Base URL（如 https://api.example.com/v1）", "Base URL（如 https://api.example.com/v1）", "Base URL (e.g. https://api.example.com/v1)", "Base URL（例：https://api.example.com/v1）") }
+        static func resolvedURL(_ url: String) -> String {
+            d("實際請求：\(url)", "实际请求：\(url)", "Requests go to: \(url)", "実際のリクエスト先：\(url)")
+        }
+        static var editCustomTitle: String { d("編輯自訂端點", "编辑自定端点", "Edit Custom Endpoint", "カスタムエンドポイントを編集") }
+        static func editProvider(_ name: String) -> String { d("編輯「\(name)」", "编辑“\(name)”", "Edit \(name)", "「\(name)」を編集") }
+        static var customKeyHint: String { d("端點不需要驗證時可留空。", "端点不需要验证时可留空。", "Leave empty if the endpoint needs no authentication.", "認証が不要な場合は空欄のままで構いません。") }
+        static var modelRequired: String { d("請先輸入或選擇模型名稱", "请先输入或选择模型名称", "Enter or choose a model first", "先にモデル名を入力または選択してください") }
         static func connectionSuccessModel(_ model: String) -> String {
             "✓ \(d("連線成功", "连接成功", "Connected", "接続成功")) (\(model))"
         }
@@ -720,6 +727,15 @@ enum L10n {
         static func apiError(_ code: Int) -> String { d("API 錯誤 (\(code))", "API 错误 (\(code))", "API error (\(code))", "APIエラー (\(code))") }
         static var decodingError: String { d("回應解析失敗", "响应解析失败", "Failed to parse response", "レスポンスの解析に失敗しました") }
         static var networkError: String { d("網路連線失敗", "网络连接失败", "Network connection failed", "ネットワーク接続に失敗しました") }
+        static var offline: String { d("目前沒有網路連線", "目前没有网络连接", "No internet connection", "インターネットに接続されていません") }
+        static var llmTimedOut: String { d("AI 服務沒有在時限內回應", "AI 服务没有在时限内响应", "The AI service did not respond in time", "AI サービスが時間内に応答しませんでした") }
+        static var cannotConnect: String { d("連不上 AI 服務，請確認服務已啟動", "连不上 AI 服务，请确认服务已启动", "Can't reach the AI service. Make sure it is running.", "AI サービスに接続できません。起動しているか確認してください") }
+        static var modelOrEndpointNotFound: String { d("找不到模型或端點，請檢查模型名稱與網址", "找不到模型或端点，请检查模型名称与网址", "Model or endpoint not found. Check the model name and URL.", "モデルまたはエンドポイントが見つかりません。モデル名と URL を確認してください") }
+        static var hostNotFound: String { d("找不到 AI 服務的主機，請檢查端點網址", "找不到 AI 服务的主机，请检查端点网址", "AI service host not found. Check the endpoint URL.", "AI サービスのホストが見つかりません。エンドポイント URL を確認してください") }
+        /// 膠囊預覽：AI 失敗、改放原始辨識文字
+        static func rawFallback(_ reason: String) -> String {
+            d("未經 AI 整理：\(reason)", "未经 AI 整理：\(reason)", "Not refined by AI: \(reason)", "AI 未処理：\(reason)")
+        }
         static func retriesExhausted(_ attempts: Int, _ code: Int) -> String {
             d("重試 \(attempts) 次仍失敗 (HTTP \(code))", "重试 \(attempts) 次仍失败 (HTTP \(code))", "Failed after \(attempts) retries (HTTP \(code))", "\(attempts)回リトライしても失敗 (HTTP \(code))")
         }

@@ -16,7 +16,9 @@ struct APISettingsView: View {
     @State private var saveStatus: String = ""
     @State private var isTesting: Bool = false
     @State private var testResult: String = ""
-    @State private var showAddCustom: Bool = false
+    @State private var showCustomSheet: Bool = false
+    /// 編輯中的自訂端點；nil 代表新增
+    @State private var editingProvider: LLMProvider? = nil
     @State private var customName: String = ""
     @State private var customBaseURL: String = ""
     @State private var ollamaRunning: Bool? = nil
@@ -68,17 +70,13 @@ struct APISettingsView: View {
                                 .labelsHidden()
                                 .fixedSize()
                                 .onChange(of: settingsStore.selectedProviderID) { _, newID in
+                                    resetProviderResults()
                                     loadKeyForCurrentProvider()
                                     updateModelForProvider(newID)
-                                    testResult = ""
-                                    saveStatus = ""
-                                    fetchedCloudModels = []
-                                    cloudModelsError = ""
-                                    cloudModelsSearch = ""
                                 }
 
                                 Button {
-                                    showAddCustom = true
+                                    beginEditing(nil)
                                 } label: {
                                     Label(L10n.API.addCustomEndpoint, systemImage: "plus")
                                 }
@@ -88,6 +86,16 @@ struct APISettingsView: View {
                                 if !settingsStore.customProviders.isEmpty {
                                     ForEach(settingsStore.customProviders) { cp in
                                         if settingsStore.selectedProviderID == cp.id {
+                                            Button {
+                                                beginEditing(cp)
+                                            } label: {
+                                                Image(systemName: "pencil")
+                                            }
+                                            .controlSize(.small)
+                                            .buttonStyle(.bordered)
+                                            .help(L10n.API.editProvider(cp.name))
+                                            .accessibilityLabel(L10n.API.editProvider(cp.name))
+
                                             Button {
                                                 removeCustomProvider(cp)
                                             } label: {
@@ -105,13 +113,19 @@ struct APISettingsView: View {
 
                             Divider()
 
-                            // API Key section (for providers that require key)
-                            if currentProvider.requiresAPIKey {
+                            // API Key section（雲端服務商必填；自訂端點選填）
+                            if usesCloudSection {
                                 // 怎麼拿 Key、要不要儲值：讓第一次設定的人不用去翻文件
                                 VStack(alignment: .leading, spacing: 4) {
                                     HStack(spacing: 10) {
                                         if let blurb = currentProvider.onboardingBlurb {
                                             Text(blurb).font(.callout).foregroundStyle(.secondary)
+                                        }
+                                        if !currentProvider.isBuiltIn {
+                                            Text(currentProvider.baseURL)
+                                                .font(.callout.monospaced())
+                                                .foregroundStyle(.secondary)
+                                                .textSelection(.enabled)
                                         }
                                         Spacer()
                                         if let url = currentProvider.keyPortalURL {
@@ -128,6 +142,11 @@ struct APISettingsView: View {
                                     }
                                 }
                                 .padding(.bottom, 2)
+
+                                if !currentProvider.requiresAPIKey {
+                                    Text(L10n.API.apiKeyOptional).font(.headline)
+                                    Text(L10n.API.customKeyHint).font(.callout).foregroundStyle(.secondary)
+                                }
 
                                 HStack(spacing: 8) {
                                     Group {
@@ -184,17 +203,20 @@ struct APISettingsView: View {
                                     }
                                     .controlSize(.small)
                                     .buttonStyle(.bordered)
-                                    .disabled(isTesting || !hasKey)
+                                    .disabled(isTesting || !canCallProvider || trimmedModel.isEmpty)
+                                    .help(trimmedModel.isEmpty ? L10n.API.modelRequired : "")
 
                                     Spacer()
 
-                                    HStack(spacing: 4) {
-                                        Circle()
-                                            .fill(hasKey ? Color.green : Color.red)
-                                            .frame(width: 8, height: 8)
-                                        Text(L10n.API.apiKeySet(hasKey))
-                                            .font(.callout)
-                                            .foregroundStyle(.secondary)
+                                    if currentProvider.requiresAPIKey || hasKey {
+                                        HStack(spacing: 4) {
+                                            Circle()
+                                                .fill(hasKey ? Color.green : Color.red)
+                                                .frame(width: 8, height: 8)
+                                            Text(L10n.API.apiKeySet(hasKey))
+                                                .font(.callout)
+                                                .foregroundStyle(.secondary)
+                                        }
                                     }
                                 }
 
@@ -428,7 +450,7 @@ struct APISettingsView: View {
                                 Text(L10n.API.model)
                                     .font(.headline)
                                 Spacer()
-                                if currentProvider.requiresAPIKey {
+                                if usesCloudSection {
                                     Button {
                                         fetchCloudModels()
                                     } label: {
@@ -440,14 +462,24 @@ struct APISettingsView: View {
                                     }
                                     .controlSize(.small)
                                     .buttonStyle(.bordered)
-                                    .disabled(isFetchingCloudModels || !hasKey)
+                                    .disabled(isFetchingCloudModels || !canCallProvider)
                                 }
                             }
 
                             TextField("Model ID", text: $settingsStore.selectedModel)
                                 .textFieldStyle(.roundedBorder)
+                                .onChange(of: settingsStore.selectedModel) { _, _ in
+                                    // 結果是針對前一個模型的
+                                    testResult = ""
+                                }
 
-                            if currentProvider.requiresAPIKey, !fetchedCloudModels.isEmpty {
+                            if trimmedModel.isEmpty, currentProvider.id != AppleOnDeviceLLM.providerID {
+                                Label(L10n.API.modelRequired, systemImage: "exclamationmark.triangle.fill")
+                                    .font(.callout)
+                                    .foregroundStyle(.orange)
+                            }
+
+                            if usesCloudSection, !fetchedCloudModels.isEmpty {
                                 if fetchedCloudModels.count > 12 {
                                     TextField(L10n.APIModels.searchPlaceholder, text: $cloudModelsSearch)
                                         .textFieldStyle(.roundedBorder)
@@ -596,16 +628,16 @@ struct APISettingsView: View {
         .onAppear {
             loadKeyForCurrentProvider()
         }
-        .sheet(isPresented: $showAddCustom) {
-            addCustomProviderSheet
+        .sheet(isPresented: $showCustomSheet) {
+            customProviderSheet
         }
     }
 
-    // MARK: - Add Custom Provider Sheet
+    // MARK: - Custom Provider Sheet（新增 / 編輯共用）
 
-    private var addCustomProviderSheet: some View {
+    private var customProviderSheet: some View {
         VStack(spacing: 16) {
-            Text(L10n.API.addCustomTitle)
+            Text(editingProvider == nil ? L10n.API.addCustomTitle : L10n.API.editCustomTitle)
                 .font(.headline)
 
             TextField(L10n.API.nameHint, text: $customName)
@@ -635,16 +667,24 @@ struct APISettingsView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
 
+            // 補全後的實際端點，貼 /v1 或完整路徑都行
+            if Self.customURLStatus(customBaseURL).isAllowed {
+                Text(L10n.API.resolvedURL(LLMProvider.normalizeChatURL(customBaseURL)))
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
             HStack {
                 Button(L10n.Common.cancel) {
-                    showAddCustom = false
-                    customName = ""
-                    customBaseURL = ""
+                    closeCustomSheet()
                 }
                 .buttonStyle(.bordered)
 
-                Button(L10n.Common.add) {
-                    addCustomProvider()
+                Button(editingProvider == nil ? L10n.Common.add : L10n.Common.save) {
+                    saveCustomProvider()
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(customName.trimmingCharacters(in: .whitespaces).isEmpty
@@ -727,13 +767,16 @@ struct APISettingsView: View {
     private func checkLMStudioStatus() {
         lmStudioRunning = nil
         lmStudioModels = []
-        let baseURL = settingsStore.lmStudioBaseURL
+        // 使用者可能連 /v1 一起貼上，偵測 API 要從 origin 算起
+        let baseURL = LLMProvider.origin(of: settingsStore.lmStudioBaseURL)
         Task {
             let running = await LLMProvider.isLMStudioRunning(baseOrigin: baseURL)
             let models = running ? await LLMProvider.fetchLMStudioModels(baseOrigin: baseURL) : []
             await MainActor.run {
                 lmStudioRunning = running
                 lmStudioModels = models
+                // 等待期間切到別家：不能把本地模型名寫進別家的設定
+                guard settingsStore.selectedProviderID == "lmstudio" else { return }
                 if running, !models.isEmpty, !models.contains(settingsStore.selectedModel) {
                     settingsStore.selectedModel = models.first ?? ""
                 }
@@ -750,6 +793,7 @@ struct APISettingsView: View {
             await MainActor.run {
                 ollamaRunning = running
                 ollamaModels = models
+                guard settingsStore.selectedProviderID == "ollama" else { return }
                 // Auto-select first model if current model is empty or not in list
                 if running, !models.isEmpty, !models.contains(settingsStore.selectedModel) {
                     settingsStore.selectedModel = models.first ?? ""
@@ -759,7 +803,7 @@ struct APISettingsView: View {
     }
 
     private func loadKeyForCurrentProvider() {
-        if currentProvider.requiresAPIKey {
+        if usesCloudSection {
             if let key = KeychainHelper.loadAPIKey(for: currentProvider.id) {
                 apiKey = key
                 // 舊版可能存過空字串，空的不算已設定
@@ -791,69 +835,90 @@ struct APISettingsView: View {
         }
     }
 
+    /// 雲端服務商與自訂端點共用同一組 key / 模型清單介面
+    private var usesCloudSection: Bool {
+        currentProvider.requiresAPIKey || !currentProvider.isBuiltIn
+    }
+
+    /// 有 key（已存或正在輸入），或這個服務商不需要 key
+    private var canCallProvider: Bool {
+        !currentProvider.requiresAPIKey || hasKey || !trimmedAPIKey.isEmpty
+    }
+
+    private var trimmedModel: String {
+        settingsStore.selectedModel.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// 測試 / 抓模型時優先用輸入框裡的 key，不必先存；nil 代表讀 Keychain
+    private var pendingAPIKey: String? {
+        usesCloudSection && !trimmedAPIKey.isEmpty ? trimmedAPIKey : nil
+    }
+
     private var trimmedAPIKey: String {
         apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private func updateModelForProvider(_ providerID: String) {
-        // OpenRouter 用 "owner/model" 前綴，沒前綴就帶上預設
-        if providerID == "openrouter", !settingsStore.selectedModel.contains("/") {
-            settingsStore.selectedModel = LLMProvider.defaultModel(for: providerID) ?? ""
-            return
-        }
-        // OpenAI 不接受前綴，剝掉
-        if providerID == "openai", settingsStore.selectedModel.contains("/") {
-            let parts = settingsStore.selectedModel.split(separator: "/")
-            if let last = parts.last, parts.count > 1 {
-                settingsStore.selectedModel = String(last)
-            }
-        }
-        // 其他雲端 provider 一律塞回該 provider 的預設模型
-        if let preset = LLMProvider.defaultModel(for: providerID) {
-            // 對 openai：上一段已剝前綴，若仍空或含 /，再 fallback
-            if providerID == "openai" {
-                if settingsStore.selectedModel.isEmpty || settingsStore.selectedModel.contains("/") {
-                    settingsStore.selectedModel = preset
-                }
-            } else if providerID != "openrouter" {
-                settingsStore.selectedModel = preset
-            }
-            return
-        }
-        // Local providers (ollama, lmstudio) 由 model list 自動帶
-        switch providerID {
-        case "ollama":
-            // Will be auto-selected from available models
-            break
-        case "lmstudio":
-            // Will be auto-selected from available models
-            break
-        default:
-            break
+        // 本地服務沒有記錄時先留空，抓到模型清單後會自動帶入第一個
+        settingsStore.selectedModel = settingsStore.modelForSwitching(to: providerID)
+        // 自訂端點沒有預設模型：直接把可用清單抓回來給使用者選
+        if settingsStore.selectedModel.isEmpty, !currentProvider.isBuiltIn {
+            fetchCloudModels()
         }
     }
 
-    private func addCustomProvider() {
-        guard Self.customURLStatus(customBaseURL).isAllowed else { return }
-        let id = "custom-\(UUID().uuidString.prefix(8).lowercased())"
-        let provider = LLMProvider.custom(id: id,
-                                          name: customName.trimmingCharacters(in: .whitespaces),
-                                          baseURL: customBaseURL.trimmingCharacters(in: .whitespacesAndNewlines))
-        settingsStore.customProviders.append(provider)
-        settingsStore.selectedProviderID = provider.id
-        showAddCustom = false
+    private func beginEditing(_ provider: LLMProvider?) {
+        editingProvider = provider
+        customName = provider?.name ?? ""
+        customBaseURL = provider?.baseURL ?? ""
+        showCustomSheet = true
+    }
+
+    private func closeCustomSheet() {
+        showCustomSheet = false
+        editingProvider = nil
         customName = ""
         customBaseURL = ""
-        loadKeyForCurrentProvider()
+    }
+
+    private func saveCustomProvider() {
+        guard Self.customURLStatus(customBaseURL).isAllowed else { return }
+        let id = editingProvider?.id ?? "custom-\(UUID().uuidString.prefix(8).lowercased())"
+        let provider = LLMProvider.custom(id: id,
+                                          name: customName.trimmingCharacters(in: .whitespaces),
+                                          baseURL: LLMProvider.normalizeChatURL(customBaseURL))
+        if let index = settingsStore.customProviders.firstIndex(where: { $0.id == id }) {
+            // 換了端點，舊的測試結果與模型清單就不算數
+            settingsStore.customProviders[index] = provider
+            resetProviderResults()
+        } else {
+            settingsStore.customProviders.append(provider)
+            // 後續（載入 key、帶入模型）由 selectedProviderID 的 onChange 處理
+            settingsStore.selectedProviderID = id
+        }
+        closeCustomSheet()
+    }
+
+    /// 清掉只屬於上一個服務商 / 端點的結果，並中止還在跑的請求，避免晚到的結果蓋上來
+    private func resetProviderResults() {
+        testConnectionTask?.cancel()
+        fetchModelsTask?.cancel()
+        isTesting = false
+        isFetchingCloudModels = false
+        testResult = ""
+        saveStatus = ""
+        fetchedCloudModels = []
+        cloudModelsError = ""
+        cloudModelsSearch = ""
     }
 
     private func removeCustomProvider(_ provider: LLMProvider) {
         KeychainHelper.deleteAPIKey(for: provider.id)
-        settingsStore.customProviders.removeAll { $0.id == provider.id }
         if settingsStore.selectedProviderID == provider.id {
             settingsStore.selectedProviderID = "openrouter"
-            loadKeyForCurrentProvider()
         }
+        settingsStore.customProviders.removeAll { $0.id == provider.id }
+        settingsStore.forgetModel(for: provider.id)
     }
 
     private func showTemporaryStatus(_ message: String) {
@@ -872,32 +937,44 @@ struct APISettingsView: View {
         testResult = ""
         let client = OpenRouterClient()
         let provider = currentProvider
-        let model = settingsStore.selectedModel
+        let model = trimmedModel
+        let key = pendingAPIKey
         testConnectionTask = Task {
             do {
-                try await client.testConnection(model: model, provider: provider)
+                try await client.testConnection(model: model, provider: provider, apiKey: key)
                 if Task.isCancelled { return }
                 await MainActor.run {
-                    testResult = L10n.API.connectionSuccessModel(model)
                     isTesting = false
-                    clearTestResult()
+                    // 驗證過的 key 直接存起來，避免測試成功卻忘了按儲存
+                    if let key, !hasKey || KeychainHelper.loadAPIKey(for: provider.id) != key {
+                        do {
+                            try KeychainHelper.saveAPIKey(key, for: provider.id)
+                            hasKey = true
+                            showTemporaryStatus(L10n.Common.saved)
+                        } catch {
+                            showTemporaryStatus(L10n.Common.saveFailed)
+                        }
+                    }
+                    let success = L10n.API.connectionSuccessModel(model)
+                    testResult = success
+                    clearTestResult(success)
                 }
             } catch is CancellationError {
                 // 被新測試取代，略過
             } catch {
                 if Task.isCancelled { return }
                 await MainActor.run {
-                    testResult = "✗ \(error.localizedDescription)"
+                    // 錯誤留在畫面上，讓使用者有時間讀完並修正
+                    testResult = "✗ \(TextRefiner.friendlyErrorMessage(error))"
                     isTesting = false
-                    clearTestResult()
                 }
             }
         }
     }
 
-    private func clearTestResult() {
+    private func clearTestResult(_ message: String) {
         DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
-            testResult = ""
+            if testResult == message { testResult = "" }
         }
     }
 
@@ -913,11 +990,12 @@ struct APISettingsView: View {
         // 取消前一個 in-flight fetch，避免重複點按造成的 race
         fetchModelsTask?.cancel()
         let provider = currentProvider
+        let key = pendingAPIKey
         isFetchingCloudModels = true
         cloudModelsError = ""
         fetchModelsTask = Task {
             do {
-                let models = try await LLMProvider.fetchOpenAIModels(provider: provider)
+                let models = try await LLMProvider.fetchOpenAIModels(provider: provider, apiKey: key)
                 if Task.isCancelled { return }
                 await MainActor.run {
                     fetchedCloudModels = models

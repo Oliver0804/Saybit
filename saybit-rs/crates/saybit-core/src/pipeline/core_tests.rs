@@ -523,8 +523,39 @@ fn pipeline_max_recording_and_silence_auto_stop() {
 }
 
 #[test]
-fn pipeline_llm_error_then_retry() {
+fn pipeline_llm_error_previews_raw_transcript() {
+    let mut h = H::new(|s| s.enable_smart_send = true);
+    for e in [LlmError::Network("connection refused".into()).into(), RefinerError::EmptyResponse.into()] {
+        h.p.refine_results.lock().push_back(Err(e));
+    }
+    h.cmd(toggle());
+    h.cmd(toggle());
+    h.pump_until(|c| c.snapshot().state == PipelineState::Previewing);
+    assert_eq!(h.core.snapshot().processed_text, "你好");
+    // 取消前就已存進歷史；不會自動輸入，也不會逾時消失
+    assert_eq!(h.p.history.lock().len(), 1);
+    assert_eq!(h.p.history.lock()[0].model_name, "");
+    h.advance(Duration::from_secs(60));
+    assert_eq!(h.state(), PipelineState::Previewing);
+    assert!(h.p.injected.lock().is_empty());
+    // 重新生成又失敗（空回應）→ 一樣保留原文，再由使用者確認輸入
+    h.cmd(PipelineCommand::Regenerate);
+    h.pump_until(|c| c.snapshot().state == PipelineState::Previewing);
+    let saved = h.p.history.lock().len();
+    h.cmd(PipelineCommand::ConfirmInject);
+    h.pump_until(|c| c.inject_cancel.is_none() && c.snapshot().state == PipelineState::Done);
+    assert_eq!(h.p.injected.lock()[0].0, "你好");
+    assert_eq!(h.p.history.lock().len(), saved, "輸入時不重複記錄");
+    h.advance(Duration::from_secs(10));
+    assert!(h.p.enters.lock().is_empty(), "未經整理的原文不自動送出");
+}
+
+#[test]
+fn pipeline_llm_error_with_selection_then_retry() {
     let mut h = H::new(|_| {});
+    // 有選取文字：口述是指令，不能拿來覆蓋選取內容
+    h.p.fg.lock().selected_text = Some("選取的文字".into());
+    *h.p.selected.lock() = Some("選取的文字".into());
     h.p.refine_results.lock().push_back(Err(LlmError::Http { status: 500, detail: String::new() }.into()));
     h.cmd(toggle());
     h.cmd(toggle());

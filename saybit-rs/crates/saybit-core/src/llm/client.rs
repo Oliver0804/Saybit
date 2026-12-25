@@ -1,11 +1,17 @@
 //! OpenAI 相容 chat/completions 串流（SSE）。阻塞式 ureq；Apple 本機模型不在 Rust 版。
-use crate::settings::{base_url_validation_message, validate_base_url};
+use super::compat::RequestTuning;
+use crate::settings::{base_url_validation_message, is_local_endpoint, validate_base_url};
 use crate::types::*;
 use crossbeam_channel::{Receiver, RecvTimeoutError};
+use std::collections::HashMap;
 use std::io::BufRead;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const MAX_RETRIES: u32 = 3;
+const TEST_RETRIES: u32 = 1;
+/// 本地模型首次載入可能要一兩分鐘
+const LOCAL_RESPONSE_TIMEOUT: Duration = Duration::from_secs(120);
 const RETRYABLE: &[u16] = &[429, 500, 502, 503, 504];
 const POLL: Duration = Duration::from_millis(50);
 const ERROR_BODY_LIMIT: usize = 4096;
@@ -17,6 +23,9 @@ pub struct LlmClient {
     agent: ureq::Agent,
     /// 非串流請求（測試連線、列模型）的逾時
     short_agent: ureq::Agent,
+    max_retries: u32,
+    /// 已知要調整參數的模型（key: provider|端點|模型），避免每次都先吃一個 400
+    tunings: Arc<Mutex<HashMap<String, RequestTuning>>>,
 }
 
 impl LlmClient {
@@ -33,7 +42,12 @@ impl LlmClient {
             .timeout_global(Some(Duration::from_secs(15)))
             .build()
             .new_agent();
-        LlmClient { agent, short_agent }
+        LlmClient { agent, short_agent, max_retries: MAX_RETRIES, tunings: Arc::default() }
+    }
+
+    /// 不重試暫時性錯誤的版本（Stage 1 用：失敗就當口述，重試留給 Stage 2）；共用連線池與參數記錄
+    pub fn without_retries(&self) -> Self {
+        LlmClient { max_retries: 0, ..self.clone() }
     }
 
     /// 串流聊天：每個 delta / usage 呼叫 on_event；cancel 置位後盡快回 Err(Cancelled)。
@@ -52,19 +66,20 @@ impl LlmClient {
     ) -> anyhow::Result<()> {
         let key = check_endpoint_and_key(provider, api_key)?;
         let url = provider.base_url.trim().to_string();
-        let is_custom = provider.id.starts_with("custom-");
-        let mut use_stream_options = provider.id != "lmstudio" && provider.id != "ollama";
-        let mut skip_delay = false;
+        let is_custom = !provider.is_built_in;
+        let tuning_key = format!("{}|{url}|{model}", provider.id);
+        let known = self.tunings.lock().ok().and_then(|m| m.get(&tuning_key).copied());
+        let mut tuning = known.unwrap_or(RequestTuning {
+            stream_options: provider.id != "lmstudio" && provider.id != "ollama",
+            ..Default::default()
+        });
+        let mut attempt = 0;
 
-        for attempt in 0..=MAX_RETRIES {
-            if attempt > 0 && !skip_delay {
-                sleep_cancellable(retry_delay(attempt - 1), cancel)?;
-            }
-            skip_delay = false;
+        loop {
             if cancel.is_cancelled() {
                 return Err(LlmError::Cancelled.into());
             }
-            let body = chat_body(provider, model, system_prompt, user_message, opts, true, use_stream_options);
+            let body = chat_body(provider, model, system_prompt, user_message, opts, true, &tuning);
             let rx = spawn_request(self.agent.clone(), url.clone(), headers(provider, &key), body);
 
             let status = match wait(&rx, cancel)? {
@@ -73,19 +88,22 @@ impl LlmClient {
                 _ => return Err(LlmError::Network("連線中斷".into()).into()),
             };
 
-            if status == 400 && is_custom && use_stream_options && attempt < MAX_RETRIES {
-                crate::logging::log(LogLevel::Info, "LLM", "自訂端點回 400，改為不送 stream_options 重試");
-                use_stream_options = false;
-                skip_delay = true;
-                continue;
-            }
             if !(200..300).contains(&status) {
                 let body = match wait(&rx, cancel)? {
                     Wire::ErrBody(b) => b,
                     _ => String::new(),
                 };
+                if matches!(status, 400 | 422) {
+                    if let Some(next) = tuning.adapted(&body, is_custom) {
+                        crate::logging::log(LogLevel::Info, "LLM", format!("服務商不支援部分參數（HTTP {status}），調整後重試"));
+                        tuning = next;
+                        continue;
+                    }
+                }
                 if RETRYABLE.contains(&status) {
-                    if attempt < MAX_RETRIES {
+                    if attempt < self.max_retries {
+                        sleep_cancellable(retry_delay(attempt), cancel)?;
+                        attempt += 1;
                         continue;
                     }
                     if !body.is_empty() {
@@ -95,12 +113,15 @@ impl LlmClient {
                             format!("LLM 重試耗盡，最後回應: {}", extract_error_message(&body)),
                         );
                     }
-                    return Err(LlmError::RetriesExhausted { status, attempts: MAX_RETRIES + 1 }.into());
+                    return Err(LlmError::RetriesExhausted { status, attempts: attempt + 1 }.into());
                 }
                 return Err(LlmError::Http { status, detail: extract_error_message(&body) }.into());
             }
 
             // 2xx → 逐行解析 SSE
+            if let Ok(mut m) = self.tunings.lock() {
+                m.insert(tuning_key.clone(), tuning);
+            }
             let mut received = false;
             loop {
                 match wait(&rx, cancel)? {
@@ -137,7 +158,6 @@ impl LlmClient {
             }
             return Ok(());
         }
-        Err(LlmError::RetriesExhausted { status: 0, attempts: MAX_RETRIES + 1 }.into())
     }
 
     /// 非串流收集全文（Stage 1 / 動作解析用）；回 (全文, usage)
@@ -161,21 +181,21 @@ impl LlmClient {
         Ok((text, usage))
     }
 
-    /// 最小請求驗證 key / 模型（含重試）
+    /// 最小請求驗證 key / 模型。使用者正在等結果，最多重試一次；不送 temperature（部分推理模型只收預設值）
     pub fn test_connection(&self, provider: &LlmProvider, api_key: Option<&str>, model: &str) -> anyhow::Result<()> {
         let key = check_endpoint_and_key(provider, api_key)?;
         let body = serde_json::json!({
             "model": model,
             "messages": [{"role": "user", "content": "Hi"}],
             "stream": false,
-            "temperature": 0,
         });
         let body = serde_json::to_vec(&body)?;
-        for attempt in 0..=MAX_RETRIES {
+        let agent = if is_local_endpoint(&provider.base_url) { &self.agent } else { &self.short_agent };
+        for attempt in 0..=TEST_RETRIES {
             if attempt > 0 {
                 std::thread::sleep(retry_delay(attempt - 1));
             }
-            let mut req = self.short_agent.post(provider.base_url.trim());
+            let mut req = agent.post(provider.base_url.trim());
             for (k, v) in headers(provider, &key) {
                 req = req.header(k.as_str(), v.as_str());
             }
@@ -185,10 +205,10 @@ impl LlmClient {
                 return Ok(());
             }
             if RETRYABLE.contains(&status) {
-                if attempt < MAX_RETRIES {
+                if attempt < TEST_RETRIES {
                     continue;
                 }
-                return Err(LlmError::RetriesExhausted { status, attempts: MAX_RETRIES + 1 }.into());
+                return Err(LlmError::RetriesExhausted { status, attempts: TEST_RETRIES + 1 }.into());
             }
             let body = read_limited(resp.into_body().into_reader());
             return Err(LlmError::Http { status, detail: extract_error_message(&body) }.into());
@@ -266,6 +286,19 @@ pub enum LlmError {
     #[error("重試 {attempts} 次後仍失敗（{}）", humanize_status(*status))] RetriesExhausted { status: u16, attempts: u32 },
 }
 
+impl LlmError {
+    /// 重送同一個請求也不會成功（key、餘額、模型、端點、連線問題）：
+    /// Stage 1 遇到就直接回報，不必讓 Stage 2 再失敗一次。
+    pub fn is_permanent(&self) -> bool {
+        match self {
+            LlmError::NoApiKey(_) | LlmError::InsecureEndpoint(_) => true,
+            LlmError::Http { status, .. } => matches!(status, 401..=404),
+            LlmError::Network(e) => !e.contains("timeout"),
+            LlmError::Stream(_) | LlmError::Cancelled | LlmError::RetriesExhausted { .. } => false,
+        }
+    }
+}
+
 /// 判斷錯誤是不是使用者取消（不是錯誤，不顯示）
 pub fn is_cancelled(err: &anyhow::Error) -> bool {
     matches!(err.downcast_ref::<LlmError>(), Some(LlmError::Cancelled))
@@ -323,7 +356,7 @@ fn chat_body(
     user_message: &str,
     opts: &LlmRequestOptions,
     stream: bool,
-    stream_options: bool,
+    tuning: &RequestTuning,
 ) -> Vec<u8> {
     let mut body = serde_json::json!({
         "model": model,
@@ -334,19 +367,20 @@ fn chat_body(
         "stream": stream,
     });
     let obj = body.as_object_mut().expect("object");
-    if let Some(t) = opts.temperature {
+    if let Some(t) = opts.temperature.filter(|_| tuning.temperature) {
         obj.insert("temperature".into(), serde_json::json!(round2(t)));
     }
-    if stream && stream_options {
+    if stream && tuning.stream_options {
         obj.insert("stream_options".into(), serde_json::json!({"include_usage": true}));
     }
     if let Some(m) = opts.max_tokens {
-        obj.insert("max_tokens".into(), serde_json::json!(m));
+        let key = if tuning.use_max_completion_tokens { "max_completion_tokens" } else { "max_tokens" };
+        obj.insert(key.into(), serde_json::json!(m));
     }
-    if let Some(p) = opts.top_p {
+    if let Some(p) = opts.top_p.filter(|_| tuning.top_p) {
         obj.insert("top_p".into(), serde_json::json!(round2(p)));
     }
-    if opts.json_mode && supports_json_mode(&provider.id) {
+    if opts.json_mode && tuning.response_format && supports_json_mode(&provider.id) {
         obj.insert("response_format".into(), serde_json::json!({"type": "json_object"}));
     }
     serde_json::to_vec(&body).unwrap_or_default()
@@ -393,6 +427,9 @@ fn spawn_request(agent: ureq::Agent, url: String, headers: Vec<(String, String)>
         .name("saybit-llm-http".into())
         .spawn(move || {
             let mut req = agent.post(&url);
+            if is_local_endpoint(&url) {
+                req = req.config().timeout_recv_response(Some(LOCAL_RESPONSE_TIMEOUT)).build();
+            }
             for (k, v) in &headers {
                 req = req.header(k.as_str(), v.as_str());
             }
@@ -608,23 +645,93 @@ mod tests {
         assert!(matches!(err.downcast_ref::<LlmError>(), Some(LlmError::InsecureEndpoint(_))));
         p.base_url = "https://api.example.com/v1/chat/completions".into();
         let err = c
-            .stream_chat(&p, None, "m", "s", "u", &LlmRequestOptions::default(), &CancelToken::new(), &mut |_| {})
+            .stream_chat(
+                &LlmProvider { requires_api_key: true, ..p },
+                None, "m", "s", "u", &LlmRequestOptions::default(), &CancelToken::new(), &mut |_| {},
+            )
             .unwrap_err();
         assert!(matches!(err.downcast_ref::<LlmError>(), Some(LlmError::NoApiKey(_))));
+    }
+
+    /// 依序回應的本機假伺服器；回傳端點與每次收到的 request body
+    fn fake_server(replies: Vec<(u16, &'static str)>) -> (String, std::thread::JoinHandle<Vec<serde_json::Value>>) {
+        use std::io::{BufReader, Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1/chat/completions", l.local_addr().unwrap());
+        let h = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for (status, reply) in replies {
+                let (mut sock, _) = l.accept().unwrap();
+                let mut r = BufReader::new(sock.try_clone().unwrap());
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    r.read_line(&mut line).unwrap();
+                    if let Some(v) = line.to_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap();
+                    }
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                }
+                let mut body = vec![0; len];
+                r.read_exact(&mut body).unwrap();
+                seen.push(serde_json::from_slice(&body).unwrap());
+                write!(sock, "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).unwrap();
+            }
+            seen
+        });
+        (url, h)
+    }
+
+    #[test]
+    fn llm_adapts_rejected_params_and_remembers() {
+        const OK: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"好\"}}]}\n\ndata: [DONE]\n\n";
+        let (url, server) =
+            fake_server(vec![(400, r#"{"error":{"message":"Unsupported value: 'temperature'"}}"#), (200, OK), (200, OK)]);
+        let p = super::super::providers::custom("custom-t", "t", &url);
+        let c = LlmClient::new();
+        let opts = LlmRequestOptions { temperature: Some(0.3), ..Default::default() };
+        for _ in 0..2 {
+            let (text, _) = c.without_retries().complete(&p, None, "m", "s", "u", &opts, &CancelToken::new()).unwrap();
+            assert_eq!(text, "好");
+        }
+        let seen = server.join().unwrap();
+        assert!(seen[0].get("temperature").is_some());
+        assert!(seen[1].get("temperature").is_none());
+        assert!(seen[2].get("temperature").is_none(), "第二次呼叫直接用記住的設定");
+    }
+
+    #[test]
+    fn llm_permanent_errors() {
+        let (url, server) = fake_server(vec![(404, r#"{"error":{"message":"model not found"}}"#)]);
+        let p = super::super::providers::custom("custom-t", "t", &url);
+        let e = LlmClient::new()
+            .complete(&p, None, "m", "s", "u", &LlmRequestOptions::default(), &CancelToken::new())
+            .unwrap_err();
+        assert!(e.downcast_ref::<LlmError>().unwrap().is_permanent());
+        server.join().unwrap();
+        // 伺服器已關閉 → 連不上
+        let e = LlmClient::new()
+            .complete(&p, None, "m", "s", "u", &LlmRequestOptions::default(), &CancelToken::new())
+            .unwrap_err();
+        assert!(e.downcast_ref::<LlmError>().unwrap().is_permanent());
+        assert_eq!(crate::llm::refiner::friendly_error(&e), "連不上 AI 服務，請確認服務已啟動");
+        assert!(!LlmError::Network("timeout: receive response".into()).is_permanent());
     }
 
     #[test]
     fn llm_chat_body_shape() {
         let p = super::super::providers::find(&Settings::default(), "lmstudio").unwrap();
         let opts = LlmRequestOptions { temperature: Some(0.3), max_tokens: Some(100), top_p: None, json_mode: true };
-        let v: serde_json::Value = serde_json::from_slice(&chat_body(&p, "m", "sys", "usr", &opts, true, false)).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&chat_body(&p, "m", "sys", "usr", &opts, true, &RequestTuning { stream_options: false, ..Default::default() })).unwrap();
         assert_eq!(v["temperature"], serde_json::json!(0.3));
         assert_eq!(v["max_tokens"], 100);
         assert!(v.get("stream_options").is_none());
         assert!(v.get("response_format").is_none());
         assert_eq!(v["messages"][0]["role"], "system");
         let o = super::super::providers::find(&Settings::default(), "openai").unwrap();
-        let v: serde_json::Value = serde_json::from_slice(&chat_body(&o, "m", "s", "u", &opts, true, true)).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&chat_body(&o, "m", "s", "u", &opts, true, &RequestTuning::default())).unwrap();
         assert_eq!(v["stream_options"]["include_usage"], true);
         assert_eq!(v["response_format"]["type"], "json_object");
     }

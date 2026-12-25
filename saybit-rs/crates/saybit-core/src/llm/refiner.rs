@@ -1,5 +1,6 @@
 //! 兩階段處理（移植 TextRefiner.swift）：字典替換 → （有 mode 跳過）Stage 1 意圖分類（8 秒逾時 fallback）→ Stage 2 潤飾/動作
 use super::client::{is_cancelled, LlmClient, LlmError};
+use super::compat::{mentions_reasoning_tag, strip_reasoning};
 use crate::logging::{log, log_sensitive};
 use crate::prompts::{self, Intent};
 use crate::types::*;
@@ -235,11 +236,13 @@ pub fn refine(
     let user_message = prompts::build_user_message(&content, existing, &meta);
 
     let opts = custom_opts(settings, prompts::temperature_for_style(style));
+    let filter_reasoning = ![Some(transcript.as_str()), selected, mode_instr].into_iter().flatten().any(mentions_reasoning_tag);
+    let visible = |s: &str| if filter_reasoning { strip_reasoning(s).to_string() } else { s.to_string() };
     let mut accumulated = String::new();
     client.stream_chat(&provider, api_key, &model, &final_prompt, &user_message, &opts, cancel, &mut |ev| match ev {
         LlmStreamEvent::Delta(d) => {
             accumulated.push_str(&d);
-            on_partial(&accumulated);
+            on_partial(&visible(&accumulated));
         }
         LlmStreamEvent::Usage(u) => add_usage(&mut usage, &u),
     })?;
@@ -247,6 +250,7 @@ pub fn refine(
     if cancel.is_cancelled() {
         return Err(LlmError::Cancelled.into());
     }
+    let accumulated = visible(&accumulated);
     if accumulated.trim().is_empty() {
         log(LogLevel::Error, "LLM", "LLM 回傳空結果");
         return Err(RefinerError::EmptyResponse.into());
@@ -256,7 +260,7 @@ pub fn refine(
     Ok(RefineResult { outcome: RefineOutcome::Text(text), usage, model })
 }
 
-/// Stage 1：8 秒逾時或失敗 fallback dictation；外部取消 rethrow Cancelled
+/// Stage 1：8 秒逾時或暫時性失敗 fallback dictation（不重試）；key 無效、連不上等重送也沒用的錯誤直接往外丟；外部取消 rethrow Cancelled
 #[allow(clippy::too_many_arguments)]
 fn classify_intent(
     client: &LlmClient,
@@ -284,7 +288,7 @@ fn classify_intent(
     );
     let opts = LlmRequestOptions { temperature: Some(0.1), json_mode: true, ..Default::default() };
     let result = run_with_timeout(INTENT_TIMEOUT, cancel, {
-        let client = client.clone();
+        let client = client.without_retries();
         let provider = provider.clone();
         let key = api_key.map(String::from);
         let model = model.to_string();
@@ -299,6 +303,9 @@ fn classify_intent(
         TimedResult::Done(Err(e)) => {
             if cancel.is_cancelled() {
                 return Err(LlmError::Cancelled.into());
+            }
+            if e.downcast_ref::<LlmError>().is_some_and(LlmError::is_permanent) {
+                return Err(e);
             }
             log(LogLevel::Error, "LLM", format!("Stage 1 失敗: {e}，fallback dictation"));
             Ok(Intent::dictation())
@@ -438,6 +445,10 @@ fn process_action_intent(
             if cancel.is_cancelled() || is_cancelled(&e) {
                 return Err(LlmError::Cancelled.into());
             }
+            // 服務商 / 連線問題不是「動作解析失敗」：往外丟，讓 pipeline 保留原文
+            if e.downcast_ref::<LlmError>().is_some() {
+                return Err(e);
+            }
             let msg = format!("動作執行失敗：{}", friendly_error(&e));
             log(LogLevel::Error, "Action", msg.clone());
             return Err(RefinerError::ActionFailed(msg).into());
@@ -486,7 +497,7 @@ pub fn looks_like_bare_command(transcript: &str, max_units: usize) -> bool {
 }
 
 pub fn strip_code_fence(raw: &str) -> String {
-    raw.trim().replace("```json", "").replace("```", "").trim().to_string()
+    strip_reasoning(raw).trim().replace("```json", "").replace("```", "").trim().to_string()
 }
 
 /// LLM 有時把 edit 模式結果以 Command JSON 回（`{"action":…,"replacement":…}`），取出 replacement
@@ -509,9 +520,24 @@ fn status_message(code: u16) -> String {
     match code {
         401 => "API Key 無效".into(),
         402 => "API 餘額不足".into(),
+        404 => "找不到模型或端點，請檢查模型名稱與網址".into(),
         429 => "API 請求過於頻繁，請稍後再試".into(),
         500..=599 => "伺服器暫時不可用".into(),
         c => format!("API 錯誤 ({c})"),
+    }
+}
+
+/// 連線失敗的原因不同，使用者要做的事也不同（ureq 的錯誤只剩文字可判斷）
+fn network_message(detail: &str) -> &'static str {
+    let d = detail.to_lowercase();
+    if d.contains("timeout") || d.contains("timed out") {
+        "AI 服務沒有在時限內回應"
+    } else if d.contains("refused") {
+        "連不上 AI 服務，請確認服務已啟動"
+    } else if d.contains("host not found") || d.contains("lookup") || d.contains("resolve") {
+        "找不到 AI 服務的主機，請檢查網路與端點網址"
+    } else {
+        "網路連線失敗"
     }
 }
 
@@ -529,7 +555,7 @@ pub fn friendly_error(err: &anyhow::Error) -> String {
                 }
             }
             LlmError::RetriesExhausted { status, attempts } => format!("重試 {attempts} 次仍失敗 (HTTP {status})"),
-            LlmError::Network(_) => "網路連線失敗".into(),
+            LlmError::Network(e) => network_message(e).into(),
             LlmError::Stream(_) | LlmError::InsecureEndpoint(_) | LlmError::Cancelled => e.to_string(),
         };
     }

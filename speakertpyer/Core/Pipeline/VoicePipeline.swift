@@ -925,8 +925,7 @@ class VoicePipeline {
             return
         } catch RefinerError.emptyResponse {
             guard isCurrent(gen) else { return }
-            session.state = .error(L10n.Errors.llmNoResponse)
-            autoResetState(after: 3.0)
+            handleLLMFailure(L10n.Errors.llmNoResponse, transcript: transcript, selectedText: selectedText)
         } catch RefinerError.actionFailed(let msg) {
             guard isCurrent(gen) else { return }
             session.state = .error(msg)
@@ -935,13 +934,39 @@ class VoicePipeline {
             guard isCurrent(gen) else { return }
             let msg = TextRefiner.friendlyErrorMessage(error)
             log.error("LLM 錯誤: \(msg) (\(error))", category: "LLM")
+            handleLLMFailure(msg, transcript: transcript, selectedText: selectedText)
+        }
+    }
+
+    /// AI 處理失敗：不能讓使用者剛說的話消失。
+    /// - 一般口述：把原始辨識文字放進預覽，由使用者決定直接輸入、重新生成或取消（不自動輸入，也不逾時關閉）。
+    /// - 有選取文字：口述內容是「指令」（例如「翻譯成日文」），貼上會蓋掉選取的文字，所以只顯示錯誤並提供重試。
+    @MainActor
+    private func handleLLMFailure(_ reason: String, transcript: String, selectedText: String?) {
+        guard selectedText?.isEmpty ?? true else {
             session.lastErrorContext = ErrorContext(
                 transcript: transcript,
                 selectedText: selectedText,
                 appContext: session.appContext
             )
-            session.state = .error(msg)
+            session.state = .error(reason)
             autoResetState(after: 5.0)
+            return
+        }
+        log.info("AI 處理失敗，改以原始辨識文字預覽", category: "Pipeline")
+        cancelPreviewAutoConfirm()
+        session.processedText = sanitizeForTarget(DictionaryHints.apply(transcript))
+        session.rawFallbackReason = reason
+        // 這段文字沒有經過模型
+        session.modelName = ""
+        session.promptTokens = 0
+        session.completionTokens = 0
+        session.totalTokens = 0
+        // 先存歷史：即使使用者取消或直接開始下一段錄音，也找得回來
+        saveToHistory()
+        session.state = .previewing
+        if settingsStore.enableSoundFeedback {
+            NSSound(named: .init("Basso"))?.play()
         }
     }
 
@@ -1041,6 +1066,7 @@ class VoicePipeline {
         guard case .previewing = session.state else { return }
         cancelPreviewAutoConfirm()
         log.info("使用者要求重新生成", category: "Pipeline")
+        session.rawFallbackReason = nil
         autoResetTask?.cancel()
         autoResetTask = nil
         session.processedText = ""
@@ -1119,13 +1145,19 @@ class VoicePipeline {
             DictionaryAutoLearner.shared.watch(injected: session.processedText, records: records, after: typingTime)
         }
 
-        saveToHistory()
+        // 原始文字在 AI 失敗當下已存過，不重複記錄
+        let isRawFallback = session.rawFallbackReason != nil
+        if !isRawFallback { saveToHistory() }
 
         if settingsStore.enableSoundFeedback {
             NSSound(named: .init("Purr"))?.play()
         }
 
-        if settingsStore.enableSmartSend, isTerminalTarget || usedScreenContext {
+        if settingsStore.enableSmartSend, isRawFallback {
+            // 未經整理的原文讓使用者先看過再自己送出
+            log.info("本次為原始辨識文字，停用 Smart Send", category: "SmartSend")
+            autoResetState(after: 2.0)
+        } else if settingsStore.enableSmartSend, isTerminalTarget || usedScreenContext {
             // 終端機：Enter 會執行指令；螢幕上下文：輸出可能被畫面上的文字影響（prompt injection），都不自動送出
             log.info(isTerminalTarget ? "目標為終端機，停用 Smart Send" : "本次使用螢幕上下文，停用 Smart Send", category: "SmartSend")
             autoResetState(after: 2.0)

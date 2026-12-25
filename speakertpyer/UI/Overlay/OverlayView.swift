@@ -234,6 +234,14 @@ struct CapsuleBarView: View {
 
     private var previewLayout: some View {
         VStack(alignment: .leading, spacing: 8) {
+            // AI 失敗時說明預覽的是原始辨識文字
+            if let reason = session.rawFallbackReason {
+                Label(L10n.Errors.rawFallback(reason), systemImage: "exclamationmark.triangle.fill")
+                    .font(.system(size: 10, weight: .medium, design: .rounded))
+                    .foregroundStyle(.orange)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
             if let reason = session.previewReason {
                 Label(
                     reason == .terminal ? L10n.Overlay.previewTerminal : L10n.Overlay.previewTargetChanged,

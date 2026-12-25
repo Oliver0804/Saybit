@@ -11,19 +11,37 @@ actor OpenRouterClient {
     /// 專用 URLSession：
     /// - 不與 URLSession.shared 競爭全域 4-per-host quota
     /// - 為 streaming 設定明確的 timeout（單次連線 30s、整段資源 5min）
-    /// - waitsForConnectivity 讓暫時離線時 OS 排隊而非立刻失敗
+    /// - 不等待連線恢復：離線時要立刻失敗，讓 pipeline 改用原始辨識文字，
+    ///   否則使用者會看著「處理中」直到 5 分鐘的資源逾時
     /// - HTTP/2 multiplexing 預設開啟
-    private let session: URLSession = {
+    private let session: URLSession
+
+    /// - Parameter protocolClasses: 測試用，攔截請求回假資料
+    init(protocolClasses: [AnyClass] = []) {
         let cfg = URLSessionConfiguration.default
         cfg.timeoutIntervalForRequest = 30
         cfg.timeoutIntervalForResource = 300
-        cfg.waitsForConnectivity = true
+        cfg.waitsForConnectivity = false
         cfg.httpMaximumConnectionsPerHost = 6
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
-        return URLSession(configuration: cfg)
-    }()
+        if !protocolClasses.isEmpty { cfg.protocolClasses = protocolClasses }
+        session = URLSession(configuration: cfg)
+    }
+
     private let jsonEncoder = JSONEncoder()
     private let jsonDecoder = JSONDecoder()
+
+    /// 已知要調整參數的模型（key: provider|端點|模型），避免每次都先吃一個 400
+    private var tunings: [String: LLMRequestTuning] = [:]
+
+    private static func tuningKey(_ provider: LLMProvider, _ model: String) -> String {
+        "\(provider.id)|\(provider.baseURL)|\(model)"
+    }
+
+    /// 等待回應的上限：本地模型首次載入可能很久
+    private static func responseTimeout(for provider: LLMProvider) -> TimeInterval {
+        provider.isLocalEndpoint ? 120 : 30
+    }
 
     // MARK: - Retry Configuration
     private let maxRetries = 3
@@ -56,6 +74,17 @@ actor OpenRouterClient {
             case .networkError(let error): return "網路錯誤：\(error.localizedDescription)"
             case .retriesExhausted(let code, let attempts):
                 return "重試 \(attempts) 次後仍失敗（\(Self.humanReadable(statusCode: code))）"
+            }
+        }
+
+        /// 重送同一個請求也不會成功（key、餘額、模型、端點、連線問題）：
+        /// Stage 1 遇到就直接回報，不必讓 Stage 2 再失敗一次。
+        nonisolated var isPermanent: Bool {
+            switch self {
+            case .noAPIKey, .insecureEndpoint: return true
+            case .invalidResponse(let code), .httpError(let code, _): return [401, 402, 403, 404].contains(code)
+            case .networkError(let error): return (error as? URLError)?.code != .timedOut
+            case .decodingError, .retriesExhausted, .streamError: return false
             }
         }
 
@@ -152,7 +181,8 @@ actor OpenRouterClient {
         maxTokens: Int? = nil,
         frequencyPenalty: Double? = nil,
         presencePenalty: Double? = nil,
-        topP: Double? = nil
+        topP: Double? = nil,
+        retries: Int? = nil
     ) -> AsyncThrowingStream<StreamEvent, Error> {
         AsyncThrowingStream { continuation in
             let task = Task {
@@ -203,9 +233,12 @@ actor OpenRouterClient {
                     }
 
                     // 本地服務（LM Studio, Ollama）可能不支援 stream_options。
-                    // 自訂端點先送（才拿得到 token 用量），回 400 再退回不送重試一次。
-                    let isCustom = provider.id.hasPrefix("custom-")
-                    var useStreamOptions = provider.id != "lmstudio" && provider.id != "ollama"
+                    // 其他端點先照常送，被拒收再依錯誤訊息拿掉不支援的參數（並記住）。
+                    let isCustom = !provider.isBuiltIn
+                    let tuningKey = Self.tuningKey(provider, model)
+                    var tuning = tunings[tuningKey] ?? LLMRequestTuning(
+                        streamOptions: provider.id != "lmstudio" && provider.id != "ollama"
+                    )
 
                     func makeRequest() throws -> URLRequest {
                         let chatRequest = OpenRouterChatRequest(
@@ -215,12 +248,13 @@ actor OpenRouterClient {
                                 .init(role: "user", content: userMessage),
                             ],
                             stream: true,
-                            temperature: temperature,
-                            streamOptions: useStreamOptions ? .init(includeUsage: true) : nil,
-                            maxTokens: maxTokens,
-                            frequencyPenalty: frequencyPenalty,
-                            presencePenalty: presencePenalty,
-                            topP: topP
+                            temperature: tuning.temperature ? temperature : nil,
+                            streamOptions: tuning.streamOptions ? .init(includeUsage: true) : nil,
+                            maxTokens: tuning.useMaxCompletionTokens ? nil : maxTokens,
+                            maxCompletionTokens: tuning.useMaxCompletionTokens ? maxTokens : nil,
+                            frequencyPenalty: tuning.penalties ? frequencyPenalty : nil,
+                            presencePenalty: tuning.penalties ? presencePenalty : nil,
+                            topP: tuning.topP ? topP : nil
                         )
                         var request = URLRequest(url: endpointURL)
                         request.httpMethod = "POST"
@@ -232,63 +266,71 @@ actor OpenRouterClient {
                             request.setValue(value, forHTTPHeaderField: key)
                         }
                         request.httpBody = try jsonEncoder.encode(chatRequest)
+                        request.timeoutInterval = Self.responseTimeout(for: provider)
                         return request
                     }
 
                     var request = try makeRequest()
 
                     // Retry loop with exponential backoff for connection phase
-                    var lastStatusCode = 0
-                    var skipNextDelay = false
-                    for attempt in 0...maxRetries {
-                        if attempt > 0 && !skipNextDelay {
-                            let delay = retryDelay(attempt: attempt - 1)
-                            try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
-                        }
-                        skipNextDelay = false
+                    let retryLimit = retries ?? maxRetries
+                    var attempt = 0
+                    var reconnected = false
+                    while true {
                         try Task.checkCancellation()
 
-                        let (bytes, response) = try await session.bytes(for: request)
+                        let bytes: URLSession.AsyncBytes
+                        let response: URLResponse
+                        do {
+                            (bytes, response) = try await session.bytes(for: request)
+                        } catch let error as URLError where error.code == .networkConnectionLost && !reconnected {
+                            // 閒置的 keep-alive 連線被伺服器關掉，重連一次即可
+                            reconnected = true
+                            continue
+                        }
 
                         guard let httpResponse = response as? HTTPURLResponse else {
                             continuation.finish(throwing: ClientError.invalidResponse(0))
                             return
                         }
 
-                        lastStatusCode = httpResponse.statusCode
+                        let statusCode = httpResponse.statusCode
 
-                        // 自訂端點不支援 stream_options → 拿掉後立即重試一次
-                        if httpResponse.statusCode == 400 && isCustom && useStreamOptions && attempt < maxRetries {
-                            AppLogger.shared.info("自訂端點回 400，改為不送 stream_options 重試", category: "LLM")
-                            useStreamOptions = false
-                            request = try makeRequest()
-                            skipNextDelay = true
-                            continue
-                        }
-
-                        // Non-retryable error → fail immediately（附上 body 前 4KB）
-                        if !(200...299).contains(httpResponse.statusCode) && !retryableStatusCodes.contains(httpResponse.statusCode) {
+                        // Non-retryable error → 參數不支援就調整後重送，否則直接失敗（附上 body 前 4KB）
+                        if !(200...299).contains(statusCode) && !retryableStatusCodes.contains(statusCode) {
                             let body = await readErrorBody(bytes)
+                            if statusCode == 400 || statusCode == 422,
+                               let next = tuning.adapted(toErrorBody: body, isCustomEndpoint: isCustom) {
+                                AppLogger.shared.info("服務商不支援部分參數（HTTP \(statusCode)），調整後重試", category: "LLM")
+                                tuning = next
+                                request = try makeRequest()
+                                continue
+                            }
                             continuation.finish(throwing: body.isEmpty
-                                ? ClientError.invalidResponse(httpResponse.statusCode)
-                                : ClientError.httpError(statusCode: httpResponse.statusCode, body: body))
+                                ? ClientError.invalidResponse(statusCode)
+                                : ClientError.httpError(statusCode: statusCode, body: body))
                             return
                         }
 
                         // Retryable error → try again (unless last attempt)
-                        if retryableStatusCodes.contains(httpResponse.statusCode) {
-                            if attempt < maxRetries { continue }
+                        if retryableStatusCodes.contains(statusCode) {
+                            if attempt < retryLimit {
+                                try await Task.sleep(nanoseconds: UInt64(retryDelay(attempt: attempt) * 1_000_000_000))
+                                attempt += 1
+                                continue
+                            }
                             let body = await readErrorBody(bytes)
                             if !body.isEmpty {
                                 AppLogger.shared.error("LLM 重試耗盡，最後回應: \(ClientError.extractErrorMessage(fromBody: body))", category: "LLM")
                             }
                             continuation.finish(throwing: ClientError.retriesExhausted(
-                                lastStatusCode: httpResponse.statusCode, attempts: maxRetries + 1
+                                lastStatusCode: statusCode, attempts: retryLimit + 1
                             ))
                             return
                         }
 
                         // Success (2xx) → stream response
+                        tunings[tuningKey] = tuning
                         var hasReceivedContent = false
                         for try await line in bytes.lines {
                             try Task.checkCancellation()
@@ -339,11 +381,6 @@ actor OpenRouterClient {
                         continuation.finish()
                         return
                     }
-
-                    // Should not reach here, but safety net
-                    continuation.finish(throwing: ClientError.retriesExhausted(
-                        lastStatusCode: lastStatusCode, attempts: maxRetries + 1
-                    ))
                 } catch {
                     // 取消（含 URLSession 因 task 取消而丟的 URLError.cancelled）一律以 CancellationError
                     // 結束，讓呼叫端能分辨「使用者取消」與「沒有回應」。
@@ -360,8 +397,10 @@ actor OpenRouterClient {
         }
     }
 
-    /// Quick API key validation with a minimal request (with retry)
-    func testConnection(model: String, provider: LLMProvider) async throws {
+    /// Quick API key validation with a minimal request。
+    /// 使用者正在等結果，最多只重試一次。
+    /// - Parameter apiKey: 尚未儲存的 key（設定頁輸入中）；nil 則讀 Keychain
+    func testConnection(model: String, provider: LLMProvider, apiKey override: String? = nil) async throws {
         if provider.id == AppleOnDeviceLLM.providerID {
             if let reason = AppleOnDeviceLLM.unavailableReason {
                 throw AppleOnDeviceLLM.LLMError.unavailable(reason)
@@ -372,11 +411,9 @@ actor OpenRouterClient {
             LLMProvider.validateBaseURL(provider.baseURL), url: provider.baseURL) {
             throw ClientError.insecureEndpoint(msg)
         }
-        let apiKey = provider.requiresAPIKey
-            ? KeychainHelper.loadAPIKey(for: provider.id)
-            : (KeychainHelper.loadAPIKey(for: provider.id) ?? "")
+        let apiKey = override ?? KeychainHelper.loadAPIKey(for: provider.id) ?? ""
 
-        guard let apiKey, (apiKey.isEmpty == false || !provider.requiresAPIKey) else {
+        guard !apiKey.isEmpty || !provider.requiresAPIKey else {
             throw ClientError.noAPIKey(provider.name)
         }
 
@@ -390,7 +427,7 @@ actor OpenRouterClient {
             model: model,
             messages: [.init(role: "user", content: "Hi")],
             stream: false,
-            temperature: 0,
+            temperature: nil,  // 部分推理模型只接受預設值
             streamOptions: nil,
             maxTokens: nil,
             frequencyPenalty: nil,
@@ -408,15 +445,22 @@ actor OpenRouterClient {
             request.setValue(value, forHTTPHeaderField: key)
         }
         request.httpBody = try jsonEncoder.encode(chatRequest)
-        request.timeoutInterval = 10
+        request.timeoutInterval = provider.isLocalEndpoint ? 120 : 15
 
-        for attempt in 0...maxRetries {
+        let testRetries = 1
+        for attempt in 0...testRetries {
             if attempt > 0 {
                 let delay = retryDelay(attempt: attempt - 1)
                 try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
             }
 
-            let (data, response) = try await session.data(for: request)
+            let data: Data
+            let response: URLResponse
+            do {
+                (data, response) = try await session.data(for: request)
+            } catch let error as URLError where error.code != .cancelled {
+                throw ClientError.networkError(error)
+            }
 
             guard let httpResponse = response as? HTTPURLResponse else {
                 throw ClientError.invalidResponse(0)
@@ -425,9 +469,9 @@ actor OpenRouterClient {
             if (200...299).contains(httpResponse.statusCode) { return }
 
             if retryableStatusCodes.contains(httpResponse.statusCode) {
-                if attempt < maxRetries { continue }
+                if attempt < testRetries { continue }
                 throw ClientError.retriesExhausted(
-                    lastStatusCode: httpResponse.statusCode, attempts: maxRetries + 1
+                    lastStatusCode: httpResponse.statusCode, attempts: testRetries + 1
                 )
             }
 
@@ -448,7 +492,8 @@ actor OpenRouterClient {
         maxTokens: Int? = nil,
         frequencyPenalty: Double? = nil,
         presencePenalty: Double? = nil,
-        topP: Double? = nil
+        topP: Double? = nil,
+        retries: Int? = nil
     ) async throws -> String {
         var result = ""
         for try await event in sendStreaming(
@@ -460,7 +505,8 @@ actor OpenRouterClient {
             maxTokens: maxTokens,
             frequencyPenalty: frequencyPenalty,
             presencePenalty: presencePenalty,
-            topP: topP
+            topP: topP,
+            retries: retries
         ) {
             if case .text(let chunk) = event {
                 result += chunk

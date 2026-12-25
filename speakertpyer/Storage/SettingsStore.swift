@@ -74,7 +74,25 @@ class SettingsStore: ObservableObject {
     }
 
     @Published var selectedModel: String {
-        didSet { UserDefaults.standard.set(selectedModel, forKey: "selectedModel") }
+        didSet {
+            UserDefaults.standard.set(selectedModel, forKey: "selectedModel")
+            modelByProvider[selectedProviderID] = selectedModel
+        }
+    }
+
+    /// 每個服務商上次使用的模型，切回來時還原，不必重新輸入
+    private(set) var modelByProvider: [String: String] {
+        didSet { UserDefaults.standard.set(modelByProvider, forKey: "modelByProvider") }
+    }
+
+    /// 切換到某服務商時該帶入的模型：上次用過的 → 該服務商預設 → 空（由使用者選，不沿用別家的模型名）
+    func modelForSwitching(to providerID: String) -> String {
+        if let remembered = modelByProvider[providerID], !remembered.isEmpty { return remembered }
+        return LLMProvider.defaultModel(for: providerID) ?? ""
+    }
+
+    func forgetModel(for providerID: String) {
+        modelByProvider[providerID] = nil
     }
 
     // MARK: - Advanced LLM Parameters
@@ -424,7 +442,11 @@ class SettingsStore: ObservableObject {
         } else {
             self.customProviders = []
         }
-        self.selectedModel = defaults.string(forKey: "selectedModel") ?? "openai/gpt-4.1-nano"
+        let model = defaults.string(forKey: "selectedModel") ?? "openai/gpt-4.1-nano"
+        self.selectedModel = model
+        var models = defaults.dictionary(forKey: "modelByProvider") as? [String: String] ?? [:]
+        models[defaults.string(forKey: "selectedProviderID") ?? "openrouter"] = model
+        self.modelByProvider = models
         self.useCustomLLMParams = defaults.object(forKey: "useCustomLLMParams") as? Bool ?? false
         self.llmMaxTokens = defaults.object(forKey: "llmMaxTokens") as? Int ?? 4096
         self.llmFrequencyPenalty = defaults.object(forKey: "llmFrequencyPenalty") as? Double ?? 0.0

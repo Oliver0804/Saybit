@@ -73,7 +73,8 @@ pub fn show(ui: &mut Ui, state: &mut AppState) {
             if state.ui.ai.models.as_ref().is_some_and(|(id, _)| id != &p.id) {
                 state.ui.ai.models = None;
             }
-            if is_local(p) {
+            // 本機 / 自訂端點沒有預設模型：直接抓清單給使用者選
+            if is_local(p) || (!p.is_built_in && state.settings.selected_model.is_empty()) {
                 fetch_models(ui.ctx(), state, p);
             }
         }
@@ -184,9 +185,8 @@ fn provider_card(ui: &mut Ui, state: &mut AppState, all: &[LlmProvider], current
                 }
             });
             if before != s.selected_provider_id {
-                if let Some(m) = providers::default_model(&s.selected_provider_id) {
-                    s.selected_model = m.to_string();
-                }
+                // 沒有預設模型的（本機 / 自訂）先清空，不沿用上一家的模型名
+                s.selected_model = providers::default_model(&s.selected_provider_id).unwrap_or_default().to_string();
             }
         });
 
@@ -215,7 +215,10 @@ fn provider_card(ui: &mut Ui, state: &mut AppState, all: &[LlmProvider], current
                 base_url_hint(ui, &providers::normalize_local_base_url(&s.lm_studio_base_url));
                 widgets::description(ui, &t("api.lmStudioHint"));
             } else if let Some(cp) = s.custom_providers.iter_mut().find(|p| p.id == current.id) {
-                ui.add(egui::TextEdit::singleline(&mut cp.base_url).desired_width(f32::INFINITY));
+                let r = ui.add(egui::TextEdit::singleline(&mut cp.base_url).desired_width(f32::INFINITY));
+                if r.lost_focus() {
+                    cp.base_url = providers::normalize_chat_url(&cp.base_url);
+                }
                 base_url_hint(ui, &cp.base_url);
             } else {
                 ui.label(RichText::new(&current.base_url).monospace().color(ui.visuals().weak_text_color()));
@@ -273,6 +276,7 @@ fn provider_card(ui: &mut Ui, state: &mut AppState, all: &[LlmProvider], current
         state.settings.custom_providers.retain(|p| p.id != id);
         if state.settings.selected_provider_id == id {
             state.settings.selected_provider_id = "openrouter".into();
+            state.settings.selected_model = providers::default_model("openrouter").unwrap_or_default().to_string();
         }
     }
     secrets_changed
@@ -340,6 +344,9 @@ fn add_custom_dialog(ctx: &egui::Context, state: &mut AppState) {
         ui.add(egui::TextEdit::singleline(&mut a.new_name).hint_text(t("api.nameHint")).desired_width(f32::INFINITY));
         ui.add(egui::TextEdit::singleline(&mut a.new_url).hint_text(t("api.baseURLHint")).desired_width(f32::INFINITY));
         let v = if a.new_url.trim().is_empty() { None } else { Some(base_url_hint(ui, a.new_url.trim())) };
+        if v == Some(settings::BaseUrlValidation::Ok) {
+            widgets::description(ui, &tf("api.resolvedURL", &[("url", &providers::normalize_chat_url(&a.new_url))]));
+        }
         let ok = !a.new_name.trim().is_empty() && v == Some(settings::BaseUrlValidation::Ok);
         ui.horizontal(|ui| {
             if ui.button(t("common.cancel")).clicked() {
@@ -356,7 +363,7 @@ fn add_custom_dialog(ctx: &egui::Context, state: &mut AppState) {
         state.settings.custom_providers.push(LlmProvider {
             id: id.clone(),
             name: a.new_name.trim().to_string(),
-            base_url: a.new_url.trim().to_string(),
+            base_url: providers::normalize_chat_url(&a.new_url),
             extra_headers: Vec::new(),
             key_placeholder: String::new(),
             model_hint: String::new(),
@@ -364,6 +371,7 @@ fn add_custom_dialog(ctx: &egui::Context, state: &mut AppState) {
             requires_api_key: false,
         });
         state.settings.selected_provider_id = id;
+        state.settings.selected_model.clear();
         close = true;
     }
     if close {

@@ -594,3 +594,175 @@ struct MenuBarSymbolTests {
         #expect(MenuBarLabel.symbol(for: .error("x")) != idle)
     }
 }
+
+// MARK: - 任意 LLM 相容層
+
+struct ReasoningFilterTests {
+
+    @Test func stripsLeadingThinkBlock() {
+        #expect(ReasoningFilter.strip("<think>\n使用者想要…\n</think>\n\n明天開會。") == "明天開會。")
+        #expect(ReasoningFilter.strip("\n<thinking>a</thinking>ok") == "ok")
+    }
+
+    @Test func unfinishedThinkingYieldsNothing() {
+        #expect(ReasoningFilter.strip("<think>還在想") == "")
+    }
+
+    @Test func missingOpeningTag() {
+        #expect(ReasoningFilter.strip("推理內容</think>\n結果") == "結果")
+    }
+
+    @Test func leavesOrdinaryTextAlone() {
+        #expect(ReasoningFilter.strip("  一般文字") == "  一般文字")
+        #expect(ReasoningFilter.strip("請說明 <think> 標籤與 </think> 的用途") == "請說明 <think> 標籤與 </think> 的用途")
+    }
+
+    @Test func skipsWhenUserContentContainsTag() {
+        #expect(ReasoningFilter.shouldFilter(inputs: ["你好", nil]))
+        #expect(!ReasoningFilter.shouldFilter(inputs: ["翻譯", "模型會輸出 </think>"]))
+    }
+}
+
+struct LLMRequestTuningTests {
+
+    @Test func dropsOnlyTheRejectedParameter() {
+        let body = #"{"error":{"message":"Unsupported value: 'temperature' does not support 0.3 with this model."}}"#
+        let next = LLMRequestTuning().adapted(toErrorBody: body, isCustomEndpoint: false)
+        #expect(next?.temperature == false)
+        #expect(next?.streamOptions == true)
+        #expect(next?.adapted(toErrorBody: body, isCustomEndpoint: false) == nil)
+    }
+
+    @Test func switchesToMaxCompletionTokens() {
+        let body = "Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead."
+        #expect(LLMRequestTuning().adapted(toErrorBody: body, isCustomEndpoint: false)?.useMaxCompletionTokens == true)
+    }
+
+    @Test func unrelatedErrorIsNotRetried() {
+        #expect(LLMRequestTuning().adapted(toErrorBody: "model not found", isCustomEndpoint: false) == nil)
+    }
+
+    @Test func customEndpointDropsStreamOptionsOnce() {
+        let next = LLMRequestTuning().adapted(toErrorBody: "bad request", isCustomEndpoint: true)
+        #expect(next?.streamOptions == false)
+        #expect(next?.adapted(toErrorBody: "bad request", isCustomEndpoint: true) == nil)
+    }
+}
+
+struct CustomEndpointTests {
+
+    @Test(arguments: [
+        ("https://api.example.com", "https://api.example.com/v1/chat/completions"),
+        ("https://api.example.com/v1/", "https://api.example.com/v1/chat/completions"),
+        (" https://api.example.com/v1/models ", "https://api.example.com/v1/chat/completions"),
+        ("https://g.example.com/v1beta/openai", "https://g.example.com/v1beta/openai/chat/completions"),
+        ("http://192.168.0.10:8000/v1/chat/completions", "http://192.168.0.10:8000/v1/chat/completions"),
+        ("https://x.example.com/d/gpt/chat/completions?api-version=2024-10-21",
+         "https://x.example.com/d/gpt/chat/completions?api-version=2024-10-21"),
+        ("not a url", "not a url"),
+    ])
+    func normalizesChatURL(raw: String, expected: String) {
+        #expect(LLMProvider.normalizeChatURL(raw) == expected)
+    }
+
+    @Test func originDropsPath() {
+        #expect(LLMProvider.origin(of: "http://192.168.0.10:1234/v1/") == "http://192.168.0.10:1234")
+    }
+
+    /// 舊版把自訂端點存成「必填 key」，讀回來要變選填；內建服務商不受影響
+    @Test func storedCustomProviderNoLongerRequiresKey() throws {
+        let json = #"{"id":"custom-1","name":"X","baseURL":"http://localhost:8000/v1/chat/completions","extraHeaders":{},"keyPlaceholder":"...","modelHint":"","isBuiltIn":false,"requiresAPIKey":true}"#
+        let custom = try JSONDecoder().decode(LLMProvider.self, from: Data(json.utf8))
+        #expect(!custom.requiresAPIKey)
+        let openAI = try JSONDecoder().decode(LLMProvider.self, from: JSONEncoder().encode(LLMProvider.openAI))
+        #expect(openAI.requiresAPIKey)
+    }
+
+    @Test func permanentErrorsSkipSecondAttempt() {
+        typealias E = OpenRouterClient.ClientError
+        #expect(E.httpError(statusCode: 401, body: "").isPermanent)
+        #expect(E.networkError(URLError(.cannotConnectToHost)).isPermanent)
+        #expect(!E.networkError(URLError(.timedOut)).isPermanent)
+        #expect(!E.retriesExhausted(lastStatusCode: 503, attempts: 1).isPermanent)
+    }
+}
+
+// MARK: - OpenRouterClient（假伺服器，不連網、不讀寫使用者設定）
+
+private final class StubServer: URLProtocol {
+    struct Reply { let status: Int; let body: String }
+    /// (請求 JSON, 第幾次) → 回應；nil 代表連線失敗
+    nonisolated(unsafe) static var handler: (([String: Any], Int) -> Reply?)?
+    nonisolated(unsafe) static var requests: [[String: Any]] = []
+
+    static func reset(_ h: @escaping ([String: Any], Int) -> Reply?) { requests = []; handler = h }
+    static func sse(_ text: String) -> Reply {
+        let json = String(data: try! JSONEncoder().encode(text), encoding: .utf8)!
+        return Reply(status: 200, body: "data: {\"choices\":[{\"delta\":{\"content\":\(json)}}]}\n\ndata: [DONE]\n\n")
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+    override func startLoading() {
+        var data = Data()
+        if let stream = request.httpBodyStream {
+            stream.open(); defer { stream.close() }
+            var buf = [UInt8](repeating: 0, count: 4096)
+            while case let n = stream.read(&buf, maxLength: buf.count), n > 0 { data.append(buf, count: n) }
+        }
+        let json = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+        Self.requests.append(json)
+        guard let reply = Self.handler?(json, Self.requests.count) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.cannotConnectToHost))
+            return
+        }
+        let http = HTTPURLResponse(url: request.url!, statusCode: reply.status, httpVersion: "HTTP/1.1",
+                                   headerFields: ["Content-Type": "text/event-stream"])!
+        client?.urlProtocol(self, didReceive: http, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(reply.body.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+}
+
+@Suite(.serialized)
+struct OpenRouterClientTests {
+    private let provider = LLMProvider.custom(id: "custom-test", name: "T", baseURL: "http://localhost:9/v1/chat/completions")
+    private let payload = LLMPayload(transcript: "hi", context: nil, mode: nil, tone: nil, languagePreference: nil,
+                                     personalDictionary: nil, snippets: nil, screenContext: nil,
+                                     whisperMode: nil, existingText: nil)
+
+    private func send(_ client: OpenRouterClient, retries: Int? = nil) async throws -> String {
+        try await client.send(systemPrompt: "s", payload: payload, model: "m", temperature: 0.3,
+                              provider: provider, maxTokens: 100, retries: retries)
+    }
+
+    @Test func adaptsParametersAndRemembers() async throws {
+        StubServer.reset { json, _ in
+            if json["temperature"] != nil { return .init(status: 400, body: "temperature is not supported") }
+            if json["max_tokens"] != nil { return .init(status: 400, body: "use max_completion_tokens") }
+            return StubServer.sse("ok")
+        }
+        let client = OpenRouterClient(protocolClasses: [StubServer.self])
+        #expect(try await send(client) == "ok")
+        #expect(StubServer.requests.count == 3)
+        #expect(StubServer.requests.last?["max_completion_tokens"] as? Int == 100)
+        // 第二次直接用學到的參數，不再先吃 400
+        #expect(try await send(client) == "ok")
+        #expect(StubServer.requests.count == 4)
+    }
+
+    @Test func zeroRetriesFailsImmediately() async {
+        StubServer.reset { _, _ in .init(status: 503, body: "") }
+        let client = OpenRouterClient(protocolClasses: [StubServer.self])
+        await #expect(throws: OpenRouterClient.ClientError.self) { _ = try await send(client, retries: 0) }
+        #expect(StubServer.requests.count == 1)
+    }
+
+    @Test func testConnectionOmitsTemperature() async throws {
+        StubServer.reset { _, _ in .init(status: 200, body: "{}") }
+        try await OpenRouterClient(protocolClasses: [StubServer.self])
+            .testConnection(model: "m", provider: provider, apiKey: "k")
+        #expect(StubServer.requests.first?["temperature"] == nil)
+    }
+}
