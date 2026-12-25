@@ -19,6 +19,9 @@ enum SaybitShared {
 
     /// 鍵盤叫醒主 App 用的 URL
     static let dictateFromKeyboardURL = URL(string: "saybit://dictate?source=keyboard")!
+
+    /// 鍵盤尚未取得完整取用時，帶使用者到主 App 的安裝說明
+    static let keyboardSetupURL = URL(string: "saybit://keyboard-setup")!
 }
 
 // MARK: - Wire Types
@@ -44,6 +47,8 @@ struct BridgeResult: Codable, Equatable {
     let id: UUID
     let text: String
     let createdAt: Date
+    /// AI 處理失敗時保留的原始辨識文字：只提供插入，不自動輸入
+    var isRaw: Bool? = nil
 }
 
 // MARK: - Bridge
@@ -68,6 +73,9 @@ final class KeyboardBridge {
         static let commandAt = "bridge.commandAt"
         static let selectedText = "bridge.selectedText"
         static let sessionExpiresAt = "bridge.sessionExpiresAt"
+        static let activityAt = "bridge.activityAt"
+        static let keyboardConnectedAt = "bridge.keyboardConnectedAt"
+        static let seenErrorAt = "bridge.seenErrorAt"
     }
 
     enum Notify {
@@ -105,6 +113,56 @@ final class KeyboardBridge {
         set { defaults?.set(newValue?.timeIntervalSince1970, forKey: Key.sessionExpiresAt) }
     }
 
+    // MARK: Activity (App writes, keyboard reads)
+
+    /// 主 App 最近一次回報狀態的時間
+    var lastActivityAt: Date? {
+        (defaults?.object(forKey: Key.activityAt) as? Double).map(Date.init(timeIntervalSince1970:))
+    }
+
+    private func stampActivity() {
+        defaults?.set(Date().timeIntervalSince1970, forKey: Key.activityAt)
+    }
+
+    /// state 停在 recording / processing，但主 App 已不在（被系統回收、當掉）。
+    /// 錄音中約 3Hz 會回報一次，幾秒沒消息就算中斷；處理中要等網路，給較長時間。
+    func isActiveStateStale(now: Date = Date()) -> Bool {
+        let limit: TimeInterval
+        switch state {
+        case .recording: limit = 4
+        case .processing: limit = 45
+        case .idle, .done, .error: return false
+        }
+        guard !isAppSessionAlive() else { return false }
+        guard let lastActivityAt else { return true }
+        return now.timeIntervalSince(lastActivityAt) > limit
+    }
+
+    /// 夠新、使用者還沒關掉的錯誤。切到主 App 再回來時鍵盤常被系統重建，
+    /// 新的實例要靠這個才知道剛才那次失敗了
+    func unseenError(maxAge: TimeInterval = 60) -> String? {
+        guard state == .error, let errorMessage, let lastActivityAt,
+              Date().timeIntervalSince(lastActivityAt) < maxAge,
+              (defaults?.object(forKey: Key.seenErrorAt) as? Double) != lastActivityAt.timeIntervalSince1970
+        else { return nil }
+        return errorMessage
+    }
+
+    func markErrorSeen() {
+        defaults?.set(defaults?.object(forKey: Key.activityAt), forKey: Key.seenErrorAt)
+    }
+
+    // MARK: Keyboard presence (keyboard writes, App reads)
+
+    /// 鍵盤最近一次在「允許完整取用」下開啟的時間（沒開完整取用時鍵盤寫不進 App Group）
+    var keyboardConnectedAt: Date? {
+        (defaults?.object(forKey: Key.keyboardConnectedAt) as? Double).map(Date.init(timeIntervalSince1970:))
+    }
+
+    func markKeyboardConnected() {
+        defaults?.set(Date().timeIntervalSince1970, forKey: Key.keyboardConnectedAt)
+    }
+
     // MARK: State (App writes, keyboard reads)
 
     var state: BridgeState {
@@ -121,6 +179,7 @@ final class KeyboardBridge {
     }
 
     func publish(state: BridgeState, partial: String? = nil, errorMessage: String? = nil) {
+        stampActivity()
         defaults?.set(state.rawValue, forKey: Key.state)
         if let partial {
             // 空字串直接移除，避免轉錄內容殘留在 App Group plist
@@ -131,12 +190,14 @@ final class KeyboardBridge {
     }
 
     func publish(partial: String, level: Float) {
+        stampActivity()
         defaults?.set(partial, forKey: Key.partial)
         defaults?.set(level, forKey: Key.level)
         DarwinNotificationCenter.post(Notify.state)
     }
 
     func publish(result text: String) {
+        stampActivity()
         let result = BridgeResult(id: UUID(), text: text, createdAt: Date())
         if let data = try? JSONEncoder().encode(result) {
             defaults?.set(data, forKey: Key.result)
@@ -145,6 +206,15 @@ final class KeyboardBridge {
         defaults?.removeObject(forKey: Key.partial)
         defaults?.set(nil, forKey: Key.errorMessage)
         DarwinNotificationCenter.post(Notify.state)
+    }
+
+    /// AI 處理失敗，但辨識文字還在：錯誤與原文一起交給鍵盤，讓使用者決定要不要插入
+    func publish(errorMessage: String, rawTranscript: String) {
+        let result = BridgeResult(id: UUID(), text: rawTranscript, createdAt: Date(), isRaw: true)
+        if let data = try? JSONEncoder().encode(result) {
+            defaults?.set(data, forKey: Key.result)
+        }
+        publish(state: .error, partial: "", errorMessage: errorMessage)
     }
 
     /// 清掉轉錄 / 結果 / 選取文字等內容（取消、空結果、關閉結果時呼叫），不改 state

@@ -41,7 +41,6 @@ final class KeyboardViewController: UIInputViewController {
 
         let root = KeyboardView(
             model: model,
-            needsGlobe: needsInputModeSwitchKey,
             globeAction: { [weak self] view, event in
                 self?.handleInputModeList(from: view, with: event)
             }
@@ -65,7 +64,16 @@ final class KeyboardViewController: UIInputViewController {
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
+        model.needsGlobe = needsInputModeSwitchKey
         model.activate()
+    }
+
+    override func viewWillLayoutSubviews() {
+        super.viewWillLayoutSubviews()
+        // viewDidLoad 時尚未連上宿主，needsInputModeSwitchKey 不準
+        if model.needsGlobe != needsInputModeSwitchKey {
+            model.needsGlobe = needsInputModeSwitchKey
+        }
     }
 
     override func viewWillDisappear(_ animated: Bool) {

@@ -22,6 +22,10 @@ final class KeyboardModel {
     private(set) var level: Float = 0
     private(set) var hasFullAccess = false
     private(set) var sessionAlive = false
+    /// 待命剩餘分鐘（無條件進位）；沒有待命時為 nil
+    private(set) var sessionMinutesLeft: Int?
+    /// 系統是否要求鍵盤自備 🌐 鍵；連上宿主後才準，由 controller 更新
+    var needsGlobe = false
     private(set) var returnKeyTitle = "換行"
     /// 不是本實例等到的結果（例如鍵盤重新出現時才發現）：不自動插入，由使用者點按鈕
     private(set) var pendingResult: BridgeResult?
@@ -35,6 +39,8 @@ final class KeyboardModel {
     @ObservationIgnored private var pollTimer: Timer?
     @ObservationIgnored private var startTimeoutTask: Task<Void, Never>?
     @ObservationIgnored private var lastInsertedText: String?
+    /// 本次按下麥克風的時間；主 App 在這之前回報的狀態都是上一輪的
+    @ObservationIgnored private var launchedAt: Date?
 
     init(
         hasFullAccess: @escaping () -> Bool,
@@ -53,11 +59,13 @@ final class KeyboardModel {
     func activate() {
         hasFullAccess = fullAccess()
         guard hasFullAccess else {
-            phase = .message("請到「設定 › 一般 › 鍵盤 › Saybit」開啟「允許完整取用」")
+            // 畫面由 KeyboardView 依 hasFullAccess 顯示常駐引導，不佔用 phase
+            phase = .ready
             return
         }
         let bridge = KeyboardBridge()
         self.bridge = bridge
+        bridge.markKeyboardConnected()
         observerToken = DarwinNotificationCenter.shared.addObserver(KeyboardBridge.Notify.state) { [weak self] in
             MainActor.assumeIsolated { self?.syncFromBridge() }
         }
@@ -71,6 +79,17 @@ final class KeyboardModel {
         refreshReturnKey()
         // 從主 App 回來時，可能已有結果在等著插入
         syncFromBridge()
+        resumeLaunching(bridge)
+    }
+
+    /// 從主 App 切回來仍停在「啟動 Saybit…」：可能在 App 裡取消了，或 App 根本沒開始錄音
+    private func resumeLaunching(_ bridge: KeyboardBridge) {
+        guard phase == .launching else { return }
+        if bridge.state == .idle, isFromCurrentLaunch(bridge) {
+            phase = .ready
+        } else {
+            scheduleLaunchTimeout(after: 3)
+        }
     }
 
     func deactivate() {
@@ -82,7 +101,23 @@ final class KeyboardModel {
     }
 
     private func refreshSession() {
-        sessionAlive = bridge?.isAppSessionAlive() ?? false
+        guard let bridge else { return }
+        sessionAlive = bridge.isAppSessionAlive()
+        let remaining = sessionAlive ? bridge.sessionExpiresAt?.timeIntervalSinceNow : nil
+        sessionMinutesLeft = remaining.map { max(1, Int(($0 / 60).rounded(.up))) }
+        if phase == .recording || phase == .processing, bridge.isActiveStateStale() {
+            showInterrupted()
+        }
+    }
+
+    private func showInterrupted() {
+        partialText = ""
+        phase = .message("Saybit 已中斷，這次沒有完成。請再按一次麥克風。")
+    }
+
+    private func isFromCurrentLaunch(_ bridge: KeyboardBridge) -> Bool {
+        guard let launchedAt else { return true }
+        return (bridge.lastActivityAt ?? .distantPast) >= launchedAt
     }
 
     func refreshReturnKey() {
@@ -100,6 +135,13 @@ final class KeyboardModel {
 
     private func syncFromBridge() {
         guard let bridge else { return }
+        // 主 App 被系統回收時 state 會停在 recording / processing，不能照著顯示「聆聽中」
+        if bridge.isActiveStateStale() {
+            if phase == .recording || phase == .processing { showInterrupted() }
+            return
+        }
+        // 剛按下麥克風、App 還沒回報：目前的 state 是上一輪留下的
+        if phase == .launching, !isFromCurrentLaunch(bridge) { return }
         switch bridge.state {
         case .recording:
             startTimeoutTask?.cancel()
@@ -122,11 +164,18 @@ final class KeyboardModel {
             } else {
                 // 舊結果或別的實例發起的：只提示，不自動插進當下的輸入框
                 pendingResult = bridge.unconsumedResult()
+                // 有結果可插入時，先前的提示不該蓋住它
+                if pendingResult != nil { dismissMessage() }
             }
         case .error:
             startTimeoutTask?.cancel()
+            // AI 失敗時主 App 會附上原始辨識文字
+            pendingResult = bridge.unconsumedResult()
             if phase == .recording || phase == .processing || phase == .launching {
+                partialText = ""
                 phase = .message(bridge.errorMessage ?? "發生錯誤")
+            } else if phase == .ready, let error = bridge.unseenError() {
+                phase = .message(error)
             }
         case .idle:
             if phase == .recording || phase == .processing {
@@ -149,8 +198,12 @@ final class KeyboardModel {
         guard let bridge, let result = pendingResult else { return }
         pendingResult = nil
         // 結果可能已被其他實例插入或已過期
-        guard bridge.unconsumedResult()?.id == result.id else { return }
+        guard bridge.unconsumedResult()?.id == result.id else {
+            phase = .message("結果已過期，請到 Saybit 的「歷史」複製。")
+            return
+        }
         bridge.markConsumed(result)
+        bridge.markErrorSeen()
         insert(result.text)
     }
 
@@ -160,11 +213,18 @@ final class KeyboardModel {
         bridge.markConsumed(result)
     }
 
+    /// 關閉失敗提示：連同附帶的原文一起放棄
+    func dismissFailure() {
+        bridge?.markErrorSeen()
+        dismissPendingResult()
+        dismissMessage()
+    }
+
     // MARK: - Mic
 
     func micTapped() {
         guard hasFullAccess, let bridge else {
-            phase = .message("請先開啟「允許完整取用」")
+            openSetupGuide()
             return
         }
         switch phase {
@@ -178,7 +238,13 @@ final class KeyboardModel {
         }
     }
 
+    /// 沒有完整取用時：打開主 App 的安裝說明。打不開也沒關係，狀態列本身就寫著步驟
+    func openSetupGuide() {
+        openURL(SaybitShared.keyboardSetupURL) { _ in }
+    }
+
     func cancelTapped() {
+        startTimeoutTask?.cancel()
         bridge?.send(.cancel)
         phase = .ready
         partialText = ""
@@ -188,6 +254,7 @@ final class KeyboardModel {
         let selected = proxy()?.selectedText
         partialText = ""
         pendingResult = nil
+        launchedAt = Date()
         UIDevice.current.playInputClick()
 
         if bridge.isAppSessionAlive() {
@@ -208,9 +275,20 @@ final class KeyboardModel {
     private func launchApp(_ bridge: KeyboardBridge, selectedText: String?) {
         bridge.send(.start, selectedText: selectedText)
         phase = .launching
+        scheduleLaunchTimeout(after: 8)
         openURL(SaybitShared.dictateFromKeyboardURL) { [weak self] success in
             guard let self, !success, self.phase == .launching else { return }
             self.phase = .message("無法開啟 Saybit，請先打開 Saybit App 啟動「鍵盤待命」")
+        }
+    }
+
+    /// 鍵盤還在畫面上，App 卻一直沒回報：給使用者重試的出口，不要無限轉圈
+    private func scheduleLaunchTimeout(after seconds: Double) {
+        startTimeoutTask?.cancel()
+        startTimeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(seconds))
+            guard let self, !Task.isCancelled, self.phase == .launching else { return }
+            self.phase = .message("Saybit 沒有回應。請再按一次麥克風，或先打開 Saybit App。")
         }
     }
 

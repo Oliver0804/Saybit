@@ -243,7 +243,11 @@ struct ProviderSettingsView: View {
                     ForEach(settingsStore.allProviders) { Text($0.name).tag($0.id) }
                 }
                 if provider.id == "lmstudio" || provider.id == "ollama" {
-                    TextField("伺服器網址", text: $settingsStore.lmStudioBaseURL)
+                    TextField(
+                        provider.id == "ollama" ? "http://192.168.1.10:11434" : "http://192.168.1.10:1234",
+                        text: provider.id == "ollama" ? $settingsStore.ollamaBaseURL : $settingsStore.lmStudioBaseURL
+                    )
+                        .accessibilityLabel("伺服器網址")
                         .keyboardType(.URL)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
@@ -252,7 +256,7 @@ struct ProviderSettingsView: View {
                 Text("服務商")
             } footer: {
                 if provider.id == "lmstudio" || provider.id == "ollama" {
-                    Text("在 iPhone 上請填 Mac 的區網網址，例如 http://192.168.1.10:1234，並確保兩台裝置在同一個 Wi-Fi。")
+                    Text("在 iPhone 上請填 Mac 的區網網址，例如 \(provider.id == "ollama" ? "http://192.168.1.10:11434" : "http://192.168.1.10:1234")，並確保兩台裝置在同一個 Wi-Fi。\(provider.id == "ollama" ? "Mac 上的 Ollama 要先允許區網連線（設定 OLLAMA_HOST=0.0.0.0）。" : "")")
                 } else {
                     Text("OpenRouter 一組 Key 就能用多家模型，也可以改成任何 OpenAI 相容服務。")
                 }

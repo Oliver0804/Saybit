@@ -35,8 +35,7 @@ struct StartKeyboardSessionIntent: AppIntent {
 
     @MainActor
     func perform() async throws -> some IntentResult {
-        let services = AppServices.shared
-        services.pipeline.keyboardSession.activate(minutes: services.mobileSettings.keyboardSessionMinutes)
+        await AppServices.shared.pipeline.activateKeyboardSession()
         return .result()
     }
 }
@@ -100,7 +99,7 @@ struct SaybitShortcuts: AppShortcutsProvider {
                 "Start \(.applicationName) keyboard session",
             ],
             shortTitle: "鍵盤待命",
-            systemImageName: "keyboard.badge.waveform"
+            systemImageName: "keyboard"
         )
         AppShortcut(
             intent: RefineTextIntent(),
