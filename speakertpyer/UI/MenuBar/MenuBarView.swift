@@ -4,139 +4,152 @@
 //
 //  Created by 顏國明 on 2026/1/27.
 //
+//  選單列（MenuBarExtra .menu 樣式）：上面放最常用的動作，
+//  只有出問題（缺權限、缺 API Key）時才顯示警示，平常保持精簡。
+//
 
 import SwiftUI
 
-struct MenuBarView: View {
-    @EnvironmentObject var settingsStore: SettingsStore
+/// 選單列圖示跟著狀態變：膠囊被擋住或在別的螢幕時，也看得出是不是正在錄音
+struct MenuBarLabel: View {
+    @ObservedObject var appDelegate: AppDelegate
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            // Status
-            HStack {
-                Image(systemName: "mic.fill")
-                    .foregroundColor(.accentColor)
-                Text("Saybit")
-                    .font(.headline)
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
+        let state = appDelegate.voicePipeline?.session.state ?? .idle
+        Image(systemName: Self.symbol(for: state))
+            .accessibilityLabel(state.accessibilityDescription)
+    }
 
+    static func symbol(for state: TranscriptionSession.State) -> String {
+        switch state {
+        case .idle, .done: return "mic.fill"
+        case .listening: return "ear"
+        case .recording: return "record.circle.fill"
+        case .processing, .confirming: return "ellipsis.circle.fill"
+        case .previewing: return "eye.fill"
+        case .error: return "exclamationmark.triangle.fill"
+        }
+    }
+}
+
+struct MenuBarView: View {
+    @EnvironmentObject var settingsStore: SettingsStore
+    @ObservedObject var appDelegate: AppDelegate
+
+    var body: some View {
+        // 錄音
+        Button(isRecording ? L10n.Menu.stopRecording : L10n.Menu.startRecording(currentHotkeyLabel)) {
+            // 引導還沒走完不允許開始錄音（停止仍可）
+            guard isRecording || appDelegate.isRecordingAllowed else { return }
+            appDelegate.voicePipeline?.toggleRecording()
+        }
+        .disabled(appDelegate.voicePipeline == nil || isProcessing || (!isRecording && !appDelegate.isRecordingAllowed))
+
+        if isRecording || isProcessing {
+            Button(isRecording ? L10n.Menu.cancelRecording : L10n.Menu.cancelProcessing) {
+                appDelegate.voicePipeline?.cancelRecording()
+            }
+        }
+
+        if !settingsStore.voiceModes.isEmpty {
+            Menu(L10n.Menu.recordWithMode) {
+                ForEach(settingsStore.voiceModes) { mode in
+                    Button(modeLabel(mode)) {
+                        guard isRecording || appDelegate.isRecordingAllowed else { return }
+                        appDelegate.voicePipeline?.toggleRecording(mode: mode)
+                    }
+                }
+            }
+            .disabled(isProcessing || (!isRecording && !appDelegate.isRecordingAllowed))
+        }
+
+        Divider()
+
+        // 處理方式
+        Picker(L10n.Menu.promptLabel(settingsStore.promptStyle.displayName), selection: $settingsStore.promptStyle) {
+            ForEach(PromptStyle.allCases) { style in
+                Text(style.displayName).tag(style)
+            }
+        }
+        Picker(L10n.Menu.toneLabel(settingsStore.toneStyle.displayName), selection: $settingsStore.toneStyle) {
+            ForEach(ToneStyle.allCases) { tone in
+                Text(tone.displayName).tag(tone)
+            }
+        }
+        Toggle(L10n.General.smartSend, isOn: $settingsStore.enableSmartSend)
+        Toggle(L10n.General.whisperMode, isOn: $settingsStore.enableWhisperMode)
+
+        // 只在需要處理時才出現
+        if !apiKeyReady || !AccessibilityManager.shared.isAuthorized {
             Divider()
-
-            // Prompt Style
-            Menu(L10n.Menu.promptLabel(settingsStore.promptStyle.displayName)) {
-                ForEach(PromptStyle.allCases) { style in
-                    Button(style.displayName) {
-                        settingsStore.promptStyle = style
-                    }
+            if !apiKeyReady {
+                Button("⚠️ " + L10n.Menu.apiKeyStatus(false) + "…") {
+                    OverlayWindowController.shared.openSettings(tab: .api)
                 }
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 4)
-
-            // Tone
-            Menu(L10n.Menu.toneLabel(settingsStore.toneStyle.displayName)) {
-                ForEach(ToneStyle.allCases) { tone in
-                    Button(tone.displayName) {
-                        settingsStore.toneStyle = tone
-                    }
+            if !AccessibilityManager.shared.isAuthorized {
+                Button("⚠️ " + L10n.Menu.accessibilityStatus(false) + "…") {
+                    AccessibilityManager.shared.promptIfNeeded()
                 }
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 4)
+        }
 
-            // Whisper Mode
-            Button {
-                settingsStore.enableWhisperMode.toggle()
-            } label: {
-                HStack {
-                    Text("Whisper Mode")
-                    Spacer()
-                    if settingsStore.enableWhisperMode {
-                        Image(systemName: "checkmark")
-                    }
-                }
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 4)
-
+        if !settingsStore.availableUpdateTag.isEmpty,
+           let url = URL(string: settingsStore.availableUpdateURL),
+           !settingsStore.availableUpdateURL.isEmpty {
             Divider()
+            Link(L10n.Menu.updateAvailable(settingsStore.availableUpdateTag), destination: url)
+        }
 
-            // Quick actions
+        Divider()
+
+        Button(L10n.Menu.fileTranscribe) {
+            OverlayWindowController.shared.openSettings(tab: .transcribe)
+        }
+        Button(L10n.Menu.history) {
+            OverlayWindowController.shared.openSettings(tab: .history)
+        }
+        Button(L10n.Menu.settings) {
+            OverlayWindowController.shared.openSettings()
+        }
+        .keyboardShortcut(",")
+
+        Menu(L10n.Menu.troubleshoot) {
             Button(L10n.Menu.reregisterHotkey(currentHotkeyLabel)) {
                 GlobalHotKeyManager.shared.register(
                     keyCode: UInt16(settingsStore.hotkeyKeyCode),
                     modifiers: CGEventFlags(rawValue: UInt64(settingsStore.hotkeyModifiers))
                 )
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 4)
-
-            Divider()
-
-            // API Key status (依目前選擇的 provider 判斷；本地服務不需 key 永遠視為已備妥)
-            HStack {
-                Circle()
-                    .fill(apiKeyReady ? Color.green : Color.red)
-                    .frame(width: 8, height: 8)
-                Text(L10n.Menu.apiKeyStatus(apiKeyReady))
-                    .font(.caption)
-                    .foregroundColor(.secondary)
+            Button(L10n.Overlay.resetPosition) {
+                OverlayWindowController.shared.resetPosition()
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 4)
-
-            // Accessibility status
-            HStack {
-                Circle()
-                    .fill(AccessibilityManager.shared.isAuthorized ? Color.green : Color.red)
-                    .frame(width: 8, height: 8)
-                Text(L10n.Menu.accessibilityStatus(AccessibilityManager.shared.isAuthorized))
-                    .font(.caption)
-                    .foregroundColor(.secondary)
+            Button(L10n.Menu.logs) {
+                OverlayWindowController.shared.openSettings(tab: .logs)
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 4)
-
-            Divider()
-
-            // Update notification (only shown when a new version is available)
-            if !settingsStore.availableUpdateTag.isEmpty {
-                if let url = URL(string: settingsStore.availableUpdateURL),
-                   !settingsStore.availableUpdateURL.isEmpty {
-                    Link(destination: url) {
-                        HStack {
-                            Image(systemName: "sparkles")
-                                .foregroundStyle(.green)
-                            Text(L10n.Menu.updateAvailable(settingsStore.availableUpdateTag))
-                                .font(.caption)
-                                .foregroundStyle(.green)
-                        }
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 4)
-                    Divider()
-                }
-            }
-
-            // Settings
-            SettingsLink {
-                Text(L10n.Common.settings)
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 4)
-
-            Divider()
-
-            // Quit
-            Button(L10n.Common.quit) {
-                NSApplication.shared.terminate(nil)
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 4)
         }
-        .frame(width: 240)
+
+        Divider()
+
+        Button(L10n.Common.quit) {
+            NSApplication.shared.terminate(nil)
+        }
+        .keyboardShortcut("q")
+    }
+
+    private var isRecording: Bool {
+        if case .recording = appDelegate.voicePipeline?.session.state { return true }
+        return false
+    }
+
+    private var isProcessing: Bool {
+        appDelegate.voicePipeline?.session.state == .processing
+    }
+
+    private func modeLabel(_ mode: VoiceMode) -> String {
+        guard let code = mode.keyCode, mode.hasHotkey else { return mode.name }
+        let hotkey = GlobalHotKeyManager.hotkeyDescription(keyCode: UInt16(code), modifiers: CGEventFlags(rawValue: mode.modifiers))
+        return "\(mode.name)（\(hotkey)）"
     }
 
     private var currentHotkeyLabel: String {
@@ -147,8 +160,6 @@ struct MenuBarView: View {
     }
 
     private var apiKeyReady: Bool {
-        let provider = settingsStore.selectedProvider
-        if !provider.requiresAPIKey { return true }
-        return KeychainHelper.loadAPIKey(for: provider.id)?.isEmpty == false
+        !settingsStore.isAPIKeyMissing
     }
 }

@@ -7,7 +7,9 @@
 
 import Combine
 import Foundation
+#if os(macOS)
 import ServiceManagement
+#endif
 
 class SettingsStore: ObservableObject {
     static var shared: SettingsStore?
@@ -57,6 +59,19 @@ class SettingsStore: ObservableObject {
                 requiresAPIKey: false
             )
         }
+        // Ollama：iPhone 上沒有本機服務，必須能指定 Mac 的區網位址；空白則維持預設 localhost
+        if provider.id == "ollama", !ollamaBaseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return LLMProvider(
+                id: provider.id,
+                name: provider.name,
+                baseURL: Self.normalizeLMStudioURL(ollamaBaseURL),
+                extraHeaders: provider.extraHeaders,
+                keyPlaceholder: provider.keyPlaceholder,
+                modelHint: provider.modelHint,
+                isBuiltIn: provider.isBuiltIn,
+                requiresAPIKey: false
+            )
+        }
         return provider
     }
 
@@ -72,7 +87,25 @@ class SettingsStore: ObservableObject {
     }
 
     @Published var selectedModel: String {
-        didSet { UserDefaults.standard.set(selectedModel, forKey: "selectedModel") }
+        didSet {
+            UserDefaults.standard.set(selectedModel, forKey: "selectedModel")
+            modelByProvider[selectedProviderID] = selectedModel
+        }
+    }
+
+    /// 每個服務商上次使用的模型，切回來時還原，不必重新輸入
+    private(set) var modelByProvider: [String: String] {
+        didSet { UserDefaults.standard.set(modelByProvider, forKey: "modelByProvider") }
+    }
+
+    /// 切換到某服務商時該帶入的模型：上次用過的 → 該服務商預設 → 空（由使用者選，不沿用別家的模型名）
+    func modelForSwitching(to providerID: String) -> String {
+        if let remembered = modelByProvider[providerID], !remembered.isEmpty { return remembered }
+        return LLMProvider.defaultModel(for: providerID) ?? ""
+    }
+
+    func forgetModel(for providerID: String) {
+        modelByProvider[providerID] = nil
     }
 
     // MARK: - Advanced LLM Parameters
@@ -156,6 +189,11 @@ class SettingsStore: ObservableObject {
         didSet { UserDefaults.standard.set(hotkeyTriggerMode.rawValue, forKey: "hotkeyTriggerMode") }
     }
 
+    /// 錄音或處理中按 Esc 取消
+    @Published var enableEscCancel: Bool {
+        didSet { UserDefaults.standard.set(enableEscCancel, forKey: "enableEscCancel") }
+    }
+
     // MARK: - Audio Input
 
     @Published var selectedInputDeviceUID: String {
@@ -200,6 +238,21 @@ class SettingsStore: ObservableObject {
         didSet { UserDefaults.standard.set(enableEchoCancellation, forKey: "enableEchoCancellation") }
     }
 
+    /// 輸入後觀察使用者的手動更正，自動加進個人字典（macOS）
+    @Published var enableAutoLearnDictionary: Bool {
+        didSet { UserDefaults.standard.set(enableAutoLearnDictionary, forKey: "enableAutoLearnDictionary") }
+    }
+
+    /// 錄音時 OCR 前景視窗文字給 AI 參考（macOS，需螢幕錄製權限）
+    @Published var enableScreenContext: Bool {
+        didSet { UserDefaults.standard.set(enableScreenContext, forKey: "enableScreenContext") }
+    }
+
+    /// 錄音時降低系統音量（macOS）
+    @Published var enableDuckingWhileRecording: Bool {
+        didSet { UserDefaults.standard.set(enableDuckingWhileRecording, forKey: "enableDuckingWhileRecording") }
+    }
+
     // MARK: - Silence Detection
 
     @Published var silenceTimeout: Double {
@@ -214,6 +267,11 @@ class SettingsStore: ObservableObject {
 
     @Published var lmStudioBaseURL: String {
         didSet { UserDefaults.standard.set(lmStudioBaseURL, forKey: "lmStudioBaseURL") }
+    }
+
+    /// 自訂的 Ollama 位址；空字串 = 使用內建的 localhost:11434
+    @Published var ollamaBaseURL: String {
+        didSet { UserDefaults.standard.set(ollamaBaseURL, forKey: "ollamaBaseURL") }
     }
 
     // MARK: - STT Engine
@@ -244,6 +302,29 @@ class SettingsStore: ObservableObject {
         didSet { UserDefaults.standard.set(previewTimeout, forKey: "previewTimeout") }
     }
 
+    /// 預覽逾時自動貼上；關閉後預覽會一直等到使用者確認或取消
+    @Published var previewTimeoutAutoInsert: Bool {
+        didSet { UserDefaults.standard.set(previewTimeoutAutoInsert, forKey: "previewTimeoutAutoInsert") }
+    }
+
+    // MARK: - AI 處理方式
+
+    /// 僅原文：辨識完直接輸出，完全不呼叫 LLM，也不需要 API Key 或端點
+    @Published var enableRawTextOnly: Bool {
+        didSet { UserDefaults.standard.set(enableRawTextOnly, forKey: "enableRawTextOnly") }
+    }
+
+    /// 快速模式：跳過 Stage 1 意圖判斷，一般口述只呼叫一次 LLM
+    @Published var enableFastMode: Bool {
+        didSet { UserDefaults.standard.set(enableFastMode, forKey: "enableFastMode") }
+    }
+
+    /// 目前的設定需要 API Key 但還沒填（僅原文模式不需要）
+    var isAPIKeyMissing: Bool {
+        guard !enableRawTextOnly, selectedProvider.requiresAPIKey else { return false }
+        return (KeychainHelper.loadAPIKey(for: selectedProvider.id) ?? "").isEmpty
+    }
+
     // MARK: - Smart Send
 
     @Published var enableSmartSend: Bool {
@@ -258,6 +339,17 @@ class SettingsStore: ObservableObject {
 
     @Published var capsuleScale: Double {
         didSet { UserDefaults.standard.set(capsuleScale, forKey: "capsuleScale") }
+    }
+
+    // MARK: - Capsule Behavior
+
+    @Published var capsuleTapAction: CapsuleTapAction {
+        didSet { UserDefaults.standard.set(capsuleTapAction.rawValue, forKey: "capsuleTapAction") }
+    }
+
+    /// 閒置時隱藏膠囊，錄音、處理或出錯時才出現
+    @Published var hideCapsuleWhenIdle: Bool {
+        didSet { UserDefaults.standard.set(hideCapsuleWhenIdle, forKey: "hideCapsuleWhenIdle") }
     }
 
     // MARK: - Microphone Sensitivity
@@ -280,11 +372,13 @@ class SettingsStore: ObservableObject {
 
     @Published var launchAtLogin: Bool {
         didSet {
+            #if os(macOS)
             if launchAtLogin {
                 try? SMAppService.mainApp.register()
             } else {
                 try? SMAppService.mainApp.unregister()
             }
+            #endif
         }
     }
 
@@ -306,6 +400,33 @@ class SettingsStore: ObservableObject {
         }
     }
 
+    // MARK: - Voice Modes
+
+    @Published var voiceModes: [VoiceMode] {
+        didSet {
+            // 編輯指令時每個按鍵都會觸發；debounce 0.4 秒再整包編碼寫入
+            voiceModesSaveWork?.cancel()
+            let work = DispatchWorkItem { [weak self] in self?.flushVoiceModes() }
+            voiceModesSaveWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: work)
+        }
+    }
+
+    private var voiceModesSaveWork: DispatchWorkItem?
+
+    /// 立即寫入尚未落盤的 voiceModes（debounce 期間要結束時可呼叫）
+    func flushVoiceModes() {
+        voiceModesSaveWork?.cancel()
+        voiceModesSaveWork = nil
+        if let data = try? JSONEncoder().encode(voiceModes) {
+            UserDefaults.standard.set(data, forKey: "voiceModes")
+        }
+    }
+
+    func voiceMode(named name: String) -> VoiceMode? {
+        voiceModes.first { $0.name.compare(name, options: [.caseInsensitive]) == .orderedSame }
+    }
+
     /// Find matching rule for a given app context identifier
     func contextRule(for appIdentifier: String) -> ContextRule? {
         contextRules.first { $0.appIdentifier == appIdentifier && $0.isEnabled }
@@ -325,6 +446,25 @@ class SettingsStore: ObservableObject {
         didSet { UserDefaults.standard.set(hasCustomOverlayPosition, forKey: "hasCustomOverlayPosition") }
     }
 
+    // MARK: - URL Scheme / 捷徑控制
+
+    /// 允許其他 App 透過 saybit:// URL 或「捷徑」控制錄音（saybit://settings 不受影響）
+    @Published var enableURLSchemeControl: Bool = UserDefaults.standard.object(forKey: "enableURLSchemeControl") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(enableURLSchemeControl, forKey: "enableURLSchemeControl") }
+    }
+
+    /// 不用詢問即可透過 saybit:// 控制錄音的來源 App（bundle ID）
+    static let defaultURLSchemeAllowedSenders = [
+        "com.apple.shortcuts",
+        "com.raycast.macos",
+        "com.runningwithcrayons.Alfred",
+        "com.elgato.StreamDeck",
+    ]
+
+    @Published var urlSchemeAllowedSenders: [String] = UserDefaults.standard.stringArray(forKey: "urlSchemeAllowedSenders") ?? SettingsStore.defaultURLSchemeAllowedSenders {
+        didSet { UserDefaults.standard.set(urlSchemeAllowedSenders, forKey: "urlSchemeAllowedSenders") }
+    }
+
     // MARK: - Init
 
     init() {
@@ -338,7 +478,11 @@ class SettingsStore: ObservableObject {
         } else {
             self.customProviders = []
         }
-        self.selectedModel = defaults.string(forKey: "selectedModel") ?? "openai/gpt-4.1-nano"
+        let model = defaults.string(forKey: "selectedModel") ?? "openai/gpt-4.1-nano"
+        self.selectedModel = model
+        var models = defaults.dictionary(forKey: "modelByProvider") as? [String: String] ?? [:]
+        models[defaults.string(forKey: "selectedProviderID") ?? "openrouter"] = model
+        self.modelByProvider = models
         self.useCustomLLMParams = defaults.object(forKey: "useCustomLLMParams") as? Bool ?? false
         self.llmMaxTokens = defaults.object(forKey: "llmMaxTokens") as? Int ?? 4096
         self.llmFrequencyPenalty = defaults.object(forKey: "llmFrequencyPenalty") as? Double ?? 0.0
@@ -355,6 +499,7 @@ class SettingsStore: ObservableObject {
         self.hotkeyKeyCode = defaults.object(forKey: "hotkeyKeyCode") as? Int ?? 49 // Space
         self.hotkeyModifiers = defaults.object(forKey: "hotkeyModifiers") as? Int ?? 0x80000 // Option
         self.hotkeyTriggerMode = HotkeyTriggerMode(rawValue: defaults.string(forKey: "hotkeyTriggerMode") ?? "") ?? .toggle
+        self.enableEscCancel = defaults.object(forKey: "enableEscCancel") as? Bool ?? true
         self.selectedInputDeviceUID = defaults.string(forKey: "selectedInputDeviceUID") ?? ""
         self.selectedMode = ProcessingMode(rawValue: defaults.string(forKey: "selectedMode") ?? "") ?? .dictation
         self.enableContextAwareness = defaults.object(forKey: "enableContextAwareness") as? Bool ?? true
@@ -363,20 +508,33 @@ class SettingsStore: ObservableObject {
         self.enableSoundFeedback = defaults.object(forKey: "enableSoundFeedback") as? Bool ?? true
         self.enableWhisperMode = defaults.object(forKey: "enableWhisperMode") as? Bool ?? false
         self.enableVoiceBandpass = defaults.object(forKey: "enableVoiceBandpass") as? Bool ?? true
+        self.enableScreenContext = defaults.bool(forKey: "enableScreenContext")
+        self.enableAutoLearnDictionary = defaults.object(forKey: "enableAutoLearnDictionary") as? Bool ?? false
+        self.enableDuckingWhileRecording = defaults.object(forKey: "enableDuckingWhileRecording") as? Bool ?? true
         self.enableEchoCancellation = defaults.object(forKey: "enableEchoCancellation") as? Bool ?? false
         self.silenceTimeout = defaults.object(forKey: "silenceTimeout") as? Double ?? 2.0
         self.enableAutoStop = defaults.object(forKey: "enableAutoStop") as? Bool ?? true
         self.lmStudioBaseURL = defaults.string(forKey: "lmStudioBaseURL") ?? "http://localhost:1234"
+        self.ollamaBaseURL = defaults.string(forKey: "ollamaBaseURL") ?? ""
         self.sttEngine = STTEngine(rawValue: defaults.string(forKey: "sttEngine") ?? "") ?? .appleSpeech
         self.whisperModel = defaults.string(forKey: "whisperModel") ?? "whisper-1"
         self.injectionMode = InjectionMode(rawValue: defaults.string(forKey: "injectionMode") ?? "") ?? .paste
         self.enablePreviewBeforeInject = defaults.object(forKey: "enablePreviewBeforeInject") as? Bool ?? false
         self.previewTimeout = defaults.object(forKey: "previewTimeout") as? Double ?? 3.0
+        self.previewTimeoutAutoInsert = defaults.object(forKey: "previewTimeoutAutoInsert") as? Bool ?? true
+        self.enableRawTextOnly = defaults.object(forKey: "enableRawTextOnly") as? Bool ?? false
+        self.enableFastMode = defaults.object(forKey: "enableFastMode") as? Bool ?? false
         self.enableSmartSend = defaults.object(forKey: "enableSmartSend") as? Bool ?? false
         self.smartSendDelay = defaults.object(forKey: "smartSendDelay") as? Double ?? 3.0
         self.capsuleScale = defaults.object(forKey: "capsuleScale") as? Double ?? 1.0
+        self.capsuleTapAction = CapsuleTapAction(rawValue: defaults.string(forKey: "capsuleTapAction") ?? "") ?? .record
+        self.hideCapsuleWhenIdle = defaults.bool(forKey: "hideCapsuleWhenIdle")
         self.micSensitivity = defaults.object(forKey: "micSensitivity") as? Double ?? 2.0
+        #if os(macOS)
         self.launchAtLogin = SMAppService.mainApp.status == .enabled
+        #else
+        self.launchAtLogin = false
+        #endif
         self.overlayPositionX = defaults.object(forKey: "overlayPositionX") as? Double ?? 0
         self.overlayPositionY = defaults.object(forKey: "overlayPositionY") as? Double ?? 0
         self.hasCustomOverlayPosition = defaults.bool(forKey: "hasCustomOverlayPosition")
@@ -387,6 +545,12 @@ class SettingsStore: ObservableObject {
             self.contextRules = decoded
         } else {
             self.contextRules = ContextRule.defaultRules
+        }
+        if let data = defaults.data(forKey: "voiceModes"),
+           let decoded = try? JSONDecoder().decode([VoiceMode].self, from: data) {
+            self.voiceModes = decoded
+        } else {
+            self.voiceModes = VoiceMode.presets
         }
     }
 }
