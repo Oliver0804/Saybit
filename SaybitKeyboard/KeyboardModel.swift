@@ -41,6 +41,7 @@ final class KeyboardModel {
     @ObservationIgnored private var lastInsertedText: String?
     /// 本次按下麥克風的時間；主 App 在這之前回報的狀態都是上一輪的
     @ObservationIgnored private var launchedAt: Date?
+    @ObservationIgnored private let instanceID = UUID().uuidString
 
     init(
         hasFullAccess: @escaping () -> Bool,
@@ -66,6 +67,7 @@ final class KeyboardModel {
         let bridge = KeyboardBridge()
         self.bridge = bridge
         bridge.markKeyboardConnected()
+        bridge.activeKeyboardID = instanceID
         observerToken = DarwinNotificationCenter.shared.addObserver(KeyboardBridge.Notify.state) { [weak self] in
             MainActor.assumeIsolated { self?.syncFromBridge() }
         }
@@ -101,7 +103,7 @@ final class KeyboardModel {
     }
 
     private func refreshSession() {
-        guard let bridge else { return }
+        guard let bridge, bridge.activeKeyboardID == instanceID else { return }
         sessionAlive = bridge.isAppSessionAlive()
         let remaining = sessionAlive ? bridge.sessionExpiresAt?.timeIntervalSinceNow : nil
         sessionMinutesLeft = remaining.map { max(1, Int(($0 / 60).rounded(.up))) }
@@ -134,7 +136,7 @@ final class KeyboardModel {
     // MARK: - Bridge Sync
 
     private func syncFromBridge() {
-        guard let bridge else { return }
+        guard let bridge, bridge.activeKeyboardID == instanceID else { return }
         // 主 App 被系統回收時 state 會停在 recording / processing，不能照著顯示「聆聽中」
         if bridge.isActiveStateStale() {
             if phase == .recording || phase == .processing { showInterrupted() }
@@ -252,6 +254,7 @@ final class KeyboardModel {
 
     private func start(_ bridge: KeyboardBridge) {
         let selected = proxy()?.selectedText
+        bridge.activeKeyboardID = instanceID
         partialText = ""
         pendingResult = nil
         launchedAt = Date()

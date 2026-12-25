@@ -76,6 +76,7 @@ final class KeyboardBridge {
         static let activityAt = "bridge.activityAt"
         static let keyboardConnectedAt = "bridge.keyboardConnectedAt"
         static let seenErrorAt = "bridge.seenErrorAt"
+        static let activeKeyboardID = "bridge.activeKeyboardID"
     }
 
     enum Notify {
@@ -157,6 +158,13 @@ final class KeyboardBridge {
     /// 鍵盤最近一次在「允許完整取用」下開啟的時間（沒開完整取用時鍵盤寫不進 App Group）
     var keyboardConnectedAt: Date? {
         (defaults?.object(forKey: Key.keyboardConnectedAt) as? Double).map(Date.init(timeIntervalSince1970:))
+    }
+
+    /// 目前在畫面上的鍵盤實例。宿主 App 被系統終止時舊實例收不到 viewWillDisappear，
+    /// 仍會監聽通知並搶先取走結果、插進已失效的輸入框；只有登記中的實例可以處理狀態
+    var activeKeyboardID: String? {
+        get { defaults?.string(forKey: Key.activeKeyboardID) }
+        set { defaults?.set(newValue, forKey: Key.activeKeyboardID) }
     }
 
     func markKeyboardConnected() {
