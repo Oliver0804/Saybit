@@ -52,7 +52,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@stable
+      # 與 ci-rs.yml 一樣釘在 1.99：cargo 1.101 的 target/debug 不再有 deps/，
+      # sherpa-rs-sys 0.6.8 的 build script 在 Linux 複製 .so 到那裡會失敗
+      - uses: dtolnay/rust-toolchain@1.99
         with:
           components: clippy
 
