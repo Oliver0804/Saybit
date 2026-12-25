@@ -304,6 +304,8 @@ enum L10n {
         static var triggerMode: String { d("觸發模式", "触发模式", "Trigger Mode", "トリガーモード") }
         static var usageGuide: String { d("使用方式", "使用方式", "Usage Guide", "使い方") }
 
+        static var escHint: String { d("錄音中按 Esc 可取消，不會輸入任何文字", "录音中按 Esc 可取消，不会输入任何文字", "Press Esc while recording to cancel without inserting anything", "録音中に Esc を押すと、何も入力せずにキャンセルできます") }
+
         // Toggle mode steps
         static var toggleStep1: String { d("按一下快捷鍵開始錄音", "按一下快捷键开始录音", "Press the hotkey once to start recording", "ショートカットを1回押して録音開始") }
         static var toggleStep2: String { d("說出想要輸入的文字", "说出想要输入的文字", "Speak what you want to type", "入力したい内容を話す") }
@@ -441,6 +443,16 @@ enum L10n {
     // MARK: - MenuBar
 
     enum Menu {
+        static func startRecording(_ hotkey: String) -> String { d("開始錄音（\(hotkey)）", "开始录音（\(hotkey)）", "Start Recording (\(hotkey))", "録音開始（\(hotkey)）") }
+        static var stopRecording: String { d("停止錄音並輸入", "停止录音并输入", "Stop Recording and Insert", "録音を停止して入力") }
+        static var cancelRecording: String { d("取消這次錄音（Esc）", "取消这次录音（Esc）", "Cancel Recording (Esc)", "この録音をキャンセル（Esc）") }
+        static var cancelProcessing: String { d("取消處理", "取消处理", "Cancel Processing", "処理をキャンセル") }
+        static var recordWithMode: String { d("用語音模式錄音", "用语音模式录音", "Record with Voice Mode", "音声モードで録音") }
+        static var fileTranscribe: String { d("檔案轉錄…", "文件转录…", "Transcribe File…", "ファイル文字起こし…") }
+        static var history: String { d("歷史紀錄…", "历史记录…", "History…", "履歴…") }
+        static var settings: String { d("設定…", "设置…", "Settings…", "設定…") }
+        static var troubleshoot: String { d("疑難排解", "疑难排解", "Troubleshooting", "トラブルシューティング") }
+        static var logs: String { d("日誌…", "日志…", "Logs…", "ログ…") }
         static func promptLabel(_ name: String) -> String { d("處理風格：\(name)", "处理风格：\(name)", "Style: \(name)", "スタイル：\(name)") }
         static func toneLabel(_ name: String) -> String { d("語調：\(name)", "语调：\(name)", "Tone: \(name)", "トーン：\(name)") }
         static func reregisterHotkey(_ label: String) -> String {
@@ -470,6 +482,23 @@ enum L10n {
         static var regenerate: String { d("重新生成", "重新生成", "Regenerate", "再生成") }
         static var retry: String { d("重試", "重试", "Retry", "リトライ") }
         static var retrying: String { d("重試中...", "重试中...", "Retrying...", "リトライ中...") }
+        static var recordingCancelled: String { d("錄音已取消", "录音已取消", "Recording cancelled", "録音をキャンセルしました") }
+        static func injectIn(_ seconds: Int) -> String { d("輸入（\(seconds)）", "输入（\(seconds)）", "Insert (\(seconds))", "入力（\(seconds)）") }
+        static func cancelIn(_ seconds: Int) -> String { d("取消（\(seconds)）", "取消（\(seconds)）", "Cancel (\(seconds))", "キャンセル（\(seconds)）") }
+        static var previewTargetChanged: String { d("你已切換 App。按「輸入」會貼到目前的視窗", "你已切换 App。点「输入」会粘贴到当前窗口", "You switched apps. Insert will paste into the current window", "アプリが切り替わりました。「入力」で現在のウィンドウに貼り付けます") }
+        static var previewTerminal: String { d("目標是終端機，請確認內容後再輸入", "目标是终端，请确认内容后再输入", "The target is a terminal. Check the text before inserting", "入力先はターミナルです。内容を確認してから入力してください") }
+        static var undo: String { d("撤銷", "撤销", "Undo", "元に戻す") }
+        // VoiceOver
+        static var a11yIdle: String { d("Saybit，待命中", "Saybit，待命中", "Saybit, ready", "Saybit、待機中") }
+        static var a11yRecording: String { d("錄音中", "录音中", "Recording", "録音中") }
+        static var a11yPreview: String { d("預覽，等待確認", "预览，等待确认", "Preview, waiting for confirmation", "プレビュー、確認待ち") }
+        static func a11yDone(_ text: String) -> String { d("已輸入：\(text)", "已输入：\(text)", "Inserted: \(text)", "入力しました：\(text)") }
+        static func a11yConfirming(_ seconds: Int) -> String { d("\(seconds) 秒後自動送出", "\(seconds) 秒后自动发送", "Sending in \(seconds) seconds", "\(seconds) 秒後に自動送信") }
+        static func a11yError(_ msg: String) -> String { d("錯誤：\(msg)", "错误：\(msg)", "Error: \(msg)", "エラー：\(msg)") }
+        // Notices
+        static var noticeHotkeyInactive: String { d("快捷鍵尚未啟用，需要「輔助使用」權限", "快捷键尚未启用，需要「辅助功能」权限", "The hotkey is off. Saybit needs Accessibility permission", "ショートカットが無効です。「アクセシビリティ」の許可が必要です") }
+        static var noticePermissionLost: String { d("輔助使用權限已被關閉，快捷鍵與文字輸入暫時無法使用", "辅助功能权限已被关闭，快捷键与文字输入暂时无法使用", "Accessibility permission was turned off. The hotkey and text insertion won't work", "アクセシビリティの許可がオフになりました。ショートカットとテキスト入力は使えません") }
+        static var noticeHotkeyReady: String { d("快捷鍵已啟用", "快捷键已启用", "Hotkey is ready", "ショートカットが有効になりました") }
         // Context menu
         static var promptStyleMenu: String { d("Prompt 風格", "Prompt 风格", "Prompt Style", "プロンプトスタイル") }
         static var toneMenu: String { d("語調", "语调", "Tone", "トーン") }
@@ -659,6 +688,8 @@ enum L10n {
             d("未設定 \(provider) API Key，請在設定中輸入", "未设置 \(provider) API Key，请在设置中输入", "\(provider) API Key not set. Please enter it in Settings.", "\(provider) API Key が未設定です。設定で入力してください。")
         }
         static var noWhisperKey: String { d("未設定 Whisper API Key，請在設定中輸入", "未设置 Whisper API Key，请在设置中输入", "Whisper API Key not set. Please enter it in Settings.", "Whisper API Key が未設定です。設定で入力してください。") }
+        static var noSpeechDetected: String { d("沒有聽到聲音，請再說一次", "没有听到声音，请再说一次", "Didn't hear anything. Please try again", "音声が聞き取れませんでした。もう一度お話しください") }
+        static var micUnavailable: String { d("無法啟動麥克風，請檢查輸入裝置與麥克風權限", "无法启动麦克风，请检查输入设备与麦克风权限", "Couldn't start the microphone. Check the input device and microphone permission", "マイクを起動できません。入力デバイスとマイクの許可を確認してください") }
         static var llmNoResponse: String { d("LLM 未回傳任何文字", "LLM 未返回任何文字", "LLM returned no text", "LLM がテキストを返しませんでした") }
         static var invalidAPIKey: String { d("API Key 無效", "API Key 无效", "Invalid API Key", "API Key が無効です") }
         static var insufficientBalance: String { d("API 餘額不足", "API 余额不足", "Insufficient API balance", "API残高不足です") }

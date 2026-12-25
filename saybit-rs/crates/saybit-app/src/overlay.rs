@@ -22,7 +22,7 @@ pub const DRAG_THRESHOLD: f32 = 4.0;
 pub const WAVE_BARS: usize = 20;
 pub const TOAST_DURATION: Duration = Duration::from_secs(3);
 /// 選單開著時視窗至少這麼大（point，不跟 capsule_scale 縮放）
-const MENU_WINDOW: Vec2 = Vec2::new(240.0, 230.0);
+const MENU_WINDOW: Vec2 = Vec2::new(240.0, 270.0);
 
 pub fn overlay_id() -> ViewportId {
     ViewportId::from_hash_of("saybit-overlay")
@@ -282,6 +282,18 @@ fn draw(ui: &mut Ui, shared: &Shared) {
     let smart_send = sh.smart_send;
     let menu = bg_resp.context_menu(|ui| {
         ui.set_min_width(180.0);
+        let cancel = match snap.state {
+            PipelineState::Recording => Some("tray.cancelRecording"),
+            PipelineState::Processing => Some("tray.cancelProcessing"),
+            _ => None,
+        };
+        if let Some(key) = cancel {
+            if ui.button(t(key)).clicked() {
+                actions.push(OverlayAction::Pipeline(PipelineCommand::CancelRecording));
+                ui.close();
+            }
+            ui.separator();
+        }
         let mut l = listening;
         if ui.checkbox(&mut l, t("overlay.listeningMode")).clicked() {
             actions.push(OverlayAction::Pipeline(if listening {
@@ -572,6 +584,10 @@ fn state_content(
                 vec2(20.0 * s, 12.0 * s),
                 egui::Label::new(egui::RichText::new(".".repeat(dots)).size(12.5 * s).strong().color(Color32::from_white_alpha(128))),
             );
+            let b = egui::Button::new(egui::RichText::new("✖").size(11.0 * s).color(dim)).frame(false);
+            if ui.add(b).on_hover_text(t("tray.cancelProcessing")).clicked() {
+                actions.push(OverlayAction::Pipeline(PipelineCommand::CancelRecording));
+            }
         }
         PipelineState::Done => {
             text(ui, "✔", 12.5 * s, theme::SUCCESS);

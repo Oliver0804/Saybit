@@ -409,6 +409,7 @@ impl SaybitApp {
         let s = &self.applied;
         TrayModel {
             recording: self.is_recording(),
+            processing: matches!(self.snapshot().state, PipelineState::Processing),
             recording_allowed: self.recording_allowed(),
             hotkey_label: crate::hotkeys::display_label(&s.hotkey),
             modes: s
@@ -465,6 +466,12 @@ impl SaybitApp {
                 self.start_or_stop(PipelineCommand::StartRecording { mode: None, expected_target: None })
             }
             HotkeyAction::Main(TriggerAction::Stop) => self.send(PipelineCommand::StopRecording),
+            HotkeyAction::Cancel => {
+                if self.is_recording() {
+                    self.send(PipelineCommand::CancelRecording);
+                    self.show_toast(t("overlay.recordingCancelled"));
+                }
+            }
             HotkeyAction::Mode(id) => {
                 let mode = find_mode(&self.applied, &id);
                 if mode.is_none() {
@@ -484,6 +491,7 @@ impl SaybitApp {
                     self.start_or_stop(PipelineCommand::ToggleRecording { mode: None });
                 }
             }
+            TrayAction::CancelRecording => self.send(PipelineCommand::CancelRecording),
             TrayAction::RecordWithMode(id) => {
                 let mode = find_mode(&self.applied, &id);
                 self.start_or_stop(PipelineCommand::ToggleRecording { mode });
@@ -762,6 +770,10 @@ impl eframe::App for SaybitApp {
         }
 
         self.handle_pipeline_events();
+        let recording = self.is_recording();
+        if let Some(h) = &mut self.hotkeys {
+            h.sync_escape(recording);
+        }
         if self.state.pipeline.is_some() {
             // 錄音中持續取音量（pipeline 也會叫醒，這裡保底）
             let snap = self.snapshot();

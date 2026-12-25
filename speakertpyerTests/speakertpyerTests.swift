@@ -8,6 +8,7 @@
 import CoreData
 import CoreGraphics
 import Foundation
+import SwiftUI
 import Testing
 @testable import Saybit
 
@@ -527,5 +528,69 @@ struct ClientErrorMessageTests {
     @Test func noAPIKeyMentionsProviderName() {
         let err = OpenRouterClient.ClientError.noAPIKey("OpenRouter")
         #expect(err.errorDescription?.contains("OpenRouter") == true)
+    }
+}
+
+// MARK: - 浮動膠囊：位置與排版
+
+struct OverlayGeometryTests {
+    private let visible = NSRect(x: 0, y: 0, width: 1440, height: 875)
+    private let margin = NSSize(width: 68, height: 80)
+
+    private func panel(centerX: CGFloat, centerY: CGFloat) -> NSRect {
+        NSRect(x: centerX - 450, y: centerY - 120, width: 900, height: 240)
+    }
+
+    @Test func panelMayReachScreenEdges() {
+        // 以前 panel（900x240）必須整個在畫面內，膠囊離左右邊緣至少 450 pt
+        let nearEdge = panel(centerX: 100, centerY: 100)
+        #expect(OverlayWindowController.clampPanel(nearEdge, margin: margin, visible: visible) == nearEdge)
+    }
+
+    @Test func panelIsPulledBackWhenCapsuleLeavesScreen() {
+        let out = OverlayWindowController.clampPanel(panel(centerX: 5000, centerY: -300), margin: margin, visible: visible)
+        #expect(out.midX == 1372)
+        #expect(out.midY == 80)
+        #expect(out.size == NSSize(width: 900, height: 240))
+    }
+
+    @Test func wideContentIsShiftedInward() {
+        let right = OverlayWindowController.inwardShift(
+            center: NSPoint(x: 1372, y: 400), size: NSSize(width: 400, height: 100), visible: visible)
+        #expect(right.dx == -132)
+        #expect(right.dy == 0)
+        let fits = OverlayWindowController.inwardShift(
+            center: NSPoint(x: 700, y: 400), size: NSSize(width: 400, height: 100), visible: visible)
+        #expect(fits == .zero)
+    }
+
+    @Test func previewLinesShrinkWithScale() {
+        #expect(CapsuleBarView.previewLineLimit(scale: 1) == 8)
+        #expect(CapsuleBarView.previewLineLimit(scale: 0.5) == 8)
+        #expect(CapsuleBarView.previewLineLimit(scale: 2) == 3)
+    }
+
+    /// 長文字要換行，不能撐出 900 pt 寬的 panel（最大縮放也一樣）
+    @MainActor @Test(arguments: [1.0, 2.0])
+    func longTextStaysInsidePanel(scale: Double) {
+        let content = ScaledLayout(scale: scale) {
+            MaxWidthLayout(maxWidth: 360) {
+                Text(String(repeating: "長文字換行測試", count: 40)).font(.system(size: 12)).lineLimit(2)
+            }
+        }
+        let size = NSHostingView(rootView: content.fixedSize()).fittingSize
+        #expect(size.width <= 360 * scale + 1)
+        #expect(size.height > 20 * scale) // 真的有第二行
+    }
+}
+
+// MARK: - 選單列圖示
+
+struct MenuBarSymbolTests {
+    @Test func recordingAndErrorAreDistinctFromIdle() {
+        let idle = MenuBarLabel.symbol(for: .idle)
+        #expect(MenuBarLabel.symbol(for: .recording) != idle)
+        #expect(MenuBarLabel.symbol(for: .processing) != idle)
+        #expect(MenuBarLabel.symbol(for: .error("x")) != idle)
     }
 }

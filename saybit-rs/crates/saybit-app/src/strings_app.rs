@@ -20,7 +20,11 @@ pub static STRINGS: &[(&str, [&str; 4])] = &[
     ("onb.chooseLanguage", ["Choose your language\n選擇語言 / 选择语言 / 言語を選択", "Choose your language\n選擇語言 / 选择语言 / 言語を選択", "Choose your language\n選擇語言 / 选择语言 / 言語を選択", "Choose your language\n選擇語言 / 选择语言 / 言語を選択"]),
     // ── 系統匣 ──
     ("tray.startRecording", ["開始錄音（{hotkey}）", "开始录音（{hotkey}）", "Start Recording ({hotkey})", "録音開始（{hotkey}）"]),
-    ("tray.stopRecording", ["停止錄音", "停止录音", "Stop Recording", "録音停止"]),
+    ("tray.stopRecording", ["停止錄音並輸入", "停止录音并输入", "Stop Recording and Insert", "録音を停止して入力"]),
+    ("tray.cancelRecording", ["取消這次錄音（Esc）", "取消这次录音（Esc）", "Cancel Recording (Esc)", "この録音をキャンセル（Esc）"]),
+    ("tray.cancelProcessing", ["取消處理", "取消处理", "Cancel Processing", "処理をキャンセル"]),
+    ("tray.tipRecording", ["Saybit — 錄音中", "Saybit — 录音中", "Saybit — Recording", "Saybit — 録音中"]),
+    ("tray.tipProcessing", ["Saybit — 處理中", "Saybit — 处理中", "Saybit — Processing", "Saybit — 処理中"]),
     ("tray.recordWithMode", ["用語音模式錄音", "用语音模式录音", "Record with Voice Mode", "音声モードで録音"]),
     ("tray.apiKeyMissing", ["⚠️ 未設定 API Key…", "⚠️ 未设置 API Key…", "⚠️ API Key Not Set…", "⚠️ API Key 未設定…"]),
     ("tray.accessibilityMissing", ["⚠️ 輔助使用未授權…", "⚠️ 辅助功能未授权…", "⚠️ Accessibility Not Authorized…", "⚠️ アクセシビリティ未許可…"]),
@@ -83,6 +87,7 @@ pub static STRINGS: &[(&str, [&str; 4])] = &[
     ("menu.updateAvailable", ["有新版可用：{tag}", "有新版可用：{tag}", "Update available: {tag}", "新バージョンあり：{tag}"]),
     // ── 膠囊（L10n.Overlay）──
     ("overlay.processing", ["處理中", "处理中", "Processing", "処理中"]),
+    ("overlay.recordingCancelled", ["錄音已取消", "录音已取消", "Recording cancelled", "録音をキャンセルしました"]),
     ("overlay.cancelled", ["已取消", "已取消", "Cancelled", "キャンセル済み"]),
     ("overlay.listening", ["等待語音...", "等待语音...", "Listening...", "音声待ち..."]),
     ("overlay.chars", ["字", "字", "chars", "文字"]),

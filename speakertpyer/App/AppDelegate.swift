@@ -10,10 +10,11 @@ import Combine
 import Speech
 import SwiftUI
 
-class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, ObservableObject {
     let settingsStore = SettingsStore()
     private var hotKeyManager: GlobalHotKeyManager?
-    private(set) var voicePipeline: VoicePipeline?
+    /// 選單列圖示與選單在 App 啟動前就建立，要 @Published 才會在 pipeline 就緒後更新
+    @Published private(set) var voicePipeline: VoicePipeline?
     private var onboardingWindow: NSWindow?
     private var tutorialWindow: NSWindow?
     private var cancellables = Set<AnyCancellable>()
@@ -479,22 +480,39 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func configurePermissionCallbacks() {
         hotKeyManager?.onRegistrationFailed = {
             OverlayWindowController.shared.showTransientNotice(
-                text: "快捷鍵尚未啟用：請到「系統設定 › 隱私權與安全性 › 輔助使用」允許 Saybit",
-                duration: 6
+                text: L10n.Overlay.noticeHotkeyInactive,
+                icon: "exclamationmark.triangle.fill",
+                duration: 10,
+                actionTitle: L10n.Common.openSettings,
+                action: { AccessibilityManager.shared.openSystemSettings() }
             )
         }
         hotKeyManager?.onPermissionLost = {
             OverlayWindowController.shared.showTransientNotice(
-                text: "輔助使用權限已被關閉，快捷鍵與文字輸入暫時無法使用",
-                duration: 6
+                text: L10n.Overlay.noticePermissionLost,
+                icon: "exclamationmark.triangle.fill",
+                duration: 10,
+                actionTitle: L10n.Common.openSettings,
+                action: { AccessibilityManager.shared.openSystemSettings() }
             )
         }
         hotKeyManager?.onRegistrationRecovered = {
-            OverlayWindowController.shared.showTransientNotice(text: "快捷鍵已啟用", duration: 2)
+            OverlayWindowController.shared.showTransientNotice(
+                text: L10n.Overlay.noticeHotkeyReady, icon: "checkmark.circle.fill", duration: 2
+            )
         }
     }
 
     private func configureHotkeyCallbacks() {
+        // 只在錄音中攔 Esc；處理中不攔，免得使用者在別的 App 按 Esc 時弄丟已經說完的內容
+        hotKeyManager?.onEscape = { [weak self] in
+            guard let pipeline = self?.voicePipeline, pipeline.session.state == .recording else { return false }
+            pipeline.cancelRecording()
+            OverlayWindowController.shared.showTransientNotice(
+                text: L10n.Overlay.recordingCancelled, icon: "xmark.circle", duration: 1.5
+            )
+            return true
+        }
         hotKeyManager?.onKeyDown = nil
         hotKeyManager?.onKeyUp = nil
         hotKeyManager?.onDoubleTap = nil

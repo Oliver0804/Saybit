@@ -266,6 +266,13 @@ struct OnboardingView: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             checkPermissions()
         }
+        // 輔助使用授權沒有通知：停在這頁時每秒檢查，打開開關就立刻變成打勾
+        .task {
+            while !Task.isCancelled {
+                checkPermissions()
+                try? await Task.sleep(for: .seconds(1))
+            }
+        }
     }
 
     private func openSystemSettings(_ path: String) {
@@ -661,8 +668,13 @@ struct OnboardingView: View {
                     .font(.callout)
                     .foregroundStyle(.orange)
             }
+            if !micGranted {
+                Label(L10n.Onboarding.micTitle + "：" + L10n.Common.notAuthorized, systemImage: "exclamationmark.triangle.fill")
+                    .font(.callout)
+                    .foregroundStyle(.orange)
+            }
             if !accessibilityGranted {
-                Label(L10n.Onboarding.accessibilityTitle + "：" + L10n.Common.notSet, systemImage: "exclamationmark.triangle.fill")
+                Label(L10n.Onboarding.accessibilityTitle + "：" + L10n.Common.notAuthorized, systemImage: "exclamationmark.triangle.fill")
                     .font(.callout)
                     .foregroundStyle(.orange)
             }

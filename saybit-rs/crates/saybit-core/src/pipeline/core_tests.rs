@@ -647,6 +647,10 @@ fn pipeline_needs_selection_and_empty_transcript() {
     *h.p.transcript.lock() = "   ".into();
     h.cmd(toggle());
     h.cmd(toggle());
+    // 沒聽到聲音要告訴使用者，不送 AI、也沒有可重試的內容，之後自動回 idle
+    h.pump_until(|c| matches!(c.snapshot().state, PipelineState::Error(_)));
+    assert!(!h.core.snapshot().can_retry);
+    h.advance(Duration::from_secs(3));
     h.pump_state(PipelineState::Idle);
     assert_eq!(h.p.refine_calls.load(Ordering::SeqCst), 0);
 }

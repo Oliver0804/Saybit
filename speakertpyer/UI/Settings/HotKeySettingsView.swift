@@ -161,6 +161,7 @@ struct HotKeySettingsView: View {
                                     StepRow(step: 4, text: L10n.HotKey.doubleTapStep4)
                                 }
                             }
+                            SettingDescription(L10n.HotKey.escHint)
                         }
                     }
                 }

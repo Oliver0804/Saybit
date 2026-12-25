@@ -10,21 +10,49 @@
 
 import SwiftUI
 
+/// 選單列圖示跟著狀態變：膠囊被擋住或在別的螢幕時，也看得出是不是正在錄音
+struct MenuBarLabel: View {
+    @ObservedObject var appDelegate: AppDelegate
+
+    var body: some View {
+        let state = appDelegate.voicePipeline?.session.state ?? .idle
+        Image(systemName: Self.symbol(for: state))
+            .accessibilityLabel(state.accessibilityDescription)
+    }
+
+    static func symbol(for state: TranscriptionSession.State) -> String {
+        switch state {
+        case .idle, .done: return "mic.fill"
+        case .listening: return "ear"
+        case .recording: return "record.circle.fill"
+        case .processing, .confirming: return "ellipsis.circle.fill"
+        case .previewing: return "eye.fill"
+        case .error: return "exclamationmark.triangle.fill"
+        }
+    }
+}
+
 struct MenuBarView: View {
     @EnvironmentObject var settingsStore: SettingsStore
-    let appDelegate: AppDelegate
+    @ObservedObject var appDelegate: AppDelegate
 
     var body: some View {
         // 錄音
-        Button(isRecording ? "停止錄音" : "開始錄音（\(currentHotkeyLabel)）") {
+        Button(isRecording ? L10n.Menu.stopRecording : L10n.Menu.startRecording(currentHotkeyLabel)) {
             // 引導還沒走完不允許開始錄音（停止仍可）
             guard isRecording || appDelegate.isRecordingAllowed else { return }
             appDelegate.voicePipeline?.toggleRecording()
         }
-        .disabled(appDelegate.voicePipeline == nil || (!isRecording && !appDelegate.isRecordingAllowed))
+        .disabled(appDelegate.voicePipeline == nil || isProcessing || (!isRecording && !appDelegate.isRecordingAllowed))
+
+        if isRecording || isProcessing {
+            Button(isRecording ? L10n.Menu.cancelRecording : L10n.Menu.cancelProcessing) {
+                appDelegate.voicePipeline?.cancelRecording()
+            }
+        }
 
         if !settingsStore.voiceModes.isEmpty {
-            Menu("用語音模式錄音") {
+            Menu(L10n.Menu.recordWithMode) {
                 ForEach(settingsStore.voiceModes) { mode in
                     Button(modeLabel(mode)) {
                         guard isRecording || appDelegate.isRecordingAllowed else { return }
@@ -32,7 +60,7 @@ struct MenuBarView: View {
                     }
                 }
             }
-            .disabled(!isRecording && !appDelegate.isRecordingAllowed)
+            .disabled(isProcessing || (!isRecording && !appDelegate.isRecordingAllowed))
         }
 
         Divider()
@@ -75,18 +103,18 @@ struct MenuBarView: View {
 
         Divider()
 
-        Button("檔案轉錄…") {
+        Button(L10n.Menu.fileTranscribe) {
             OverlayWindowController.shared.openSettings(tab: .transcribe)
         }
-        Button("歷史紀錄…") {
+        Button(L10n.Menu.history) {
             OverlayWindowController.shared.openSettings(tab: .history)
         }
-        Button(L10n.Common.settings + "…") {
+        Button(L10n.Menu.settings) {
             OverlayWindowController.shared.openSettings()
         }
         .keyboardShortcut(",")
 
-        Menu("疑難排解") {
+        Menu(L10n.Menu.troubleshoot) {
             Button(L10n.Menu.reregisterHotkey(currentHotkeyLabel)) {
                 GlobalHotKeyManager.shared.register(
                     keyCode: UInt16(settingsStore.hotkeyKeyCode),
@@ -96,7 +124,7 @@ struct MenuBarView: View {
             Button(L10n.Overlay.resetPosition) {
                 OverlayWindowController.shared.resetPosition()
             }
-            Button("日誌…") {
+            Button(L10n.Menu.logs) {
                 OverlayWindowController.shared.openSettings(tab: .logs)
             }
         }
@@ -112,6 +140,10 @@ struct MenuBarView: View {
     private var isRecording: Bool {
         if case .recording = appDelegate.voicePipeline?.session.state { return true }
         return false
+    }
+
+    private var isProcessing: Bool {
+        appDelegate.voicePipeline?.session.state == .processing
     }
 
     private func modeLabel(_ mode: VoiceMode) -> String {

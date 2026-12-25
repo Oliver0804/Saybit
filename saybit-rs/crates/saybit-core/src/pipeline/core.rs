@@ -794,10 +794,11 @@ impl Core {
         self.start_refine();
     }
 
-    /// 空轉錄：一般情況回 idle；聆聽模式下連續多次（噪音觸發）就停止聆聽並提示
+    /// 空轉錄：一般情況提示沒聽到聲音；聆聽模式下連續多次（噪音觸發）就停止聆聽並提示
     fn handle_empty_transcript(&mut self, now: Instant) {
         if !self.listening_enabled {
-            self.return_to_idle(now);
+            // 不能默默消失：使用者講完卻什麼都沒發生，會以為 App 壞了
+            self.error("沒有聽到聲音，請再說一次".into(), Duration::from_millis(2500), now);
             return;
         }
         self.empty_streak += 1;

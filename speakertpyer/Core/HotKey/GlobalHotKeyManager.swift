@@ -16,6 +16,11 @@ class GlobalHotKeyManager {
     var onKeyUp: (() -> Void)?
     var onDoubleTap: (() -> Void)?
 
+    /// 按下 Esc 時呼叫；回傳 true 代表已處理（取消錄音），這次按鍵不再傳給前景 App。
+    /// 沒在錄音時必須回傳 false，否則會吃掉使用者平常的 Esc。
+    var onEscape: (() -> Bool)?
+    private var isEscapeConsumed = false
+
     private var registeredKeyCode: UInt16 = 49 // Space
     private var registeredModifiers: CGEventFlags = .maskAlternate // Option
     private var eventTap: CFMachPort?
@@ -260,6 +265,21 @@ class GlobalHotKeyManager {
             if type == .keyDown, extraKeyDownCode == keyCode { return nil } // 長按重複
             if type == .keyUp, extraKeyDownCode == keyCode {
                 extraKeyDownCode = nil
+                return nil
+            }
+        }
+
+        // 錄音中按 Esc 取消。只認單獨的 Esc；按住說話時修飾鍵還按著，所以主快捷鍵按住期間也算
+        if keyCode == 53 {
+            if type == .keyDown {
+                if isEscapeConsumed { return nil } // 長按重複
+                let mods = flags.intersection([.maskCommand, .maskControl, .maskAlternate, .maskShift])
+                if mods.isEmpty || isHotkeyDown, onEscape?() == true {
+                    isEscapeConsumed = true
+                    return nil
+                }
+            } else if type == .keyUp, isEscapeConsumed {
+                isEscapeConsumed = false
                 return nil
             }
         }

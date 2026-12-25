@@ -287,12 +287,17 @@ class VoicePipeline {
             session.state = .idle
         }
 
+        session.errorRecovery = nil
+        session.previewReason = nil
+
         // Check prerequisites（失敗時 returnToIdle 會從 .error 回來而停止聆聽模式，避免無限循環）
         let provider = settingsStore.selectedProvider
         if provider.requiresAPIKey, KeychainHelper.loadAPIKey(for: provider.id) == nil {
             log.error("未設定 \(provider.name) API Key", category: "Pipeline")
+            session.lastErrorContext = nil
+            session.errorRecovery = .apiKey
             session.state = .error(L10n.Errors.noAPIKey(provider.name))
-            autoResetState(after: 3.0)
+            autoResetState(after: 6.0)
             return
         }
 
@@ -300,16 +305,20 @@ class VoicePipeline {
         if settingsStore.sttEngine == .whisperAPI {
             guard let key = KeychainHelper.loadAPIKey(for: "whisper_api"), !key.isEmpty else {
                 log.error("未設定 Whisper API Key", category: "Pipeline")
+                session.lastErrorContext = nil
+                session.errorRecovery = .speechEngine
                 session.state = .error(L10n.Errors.noWhisperKey)
-                autoResetState(after: 3.0)
+                autoResetState(after: 6.0)
                 return
             }
         }
 
         if settingsStore.sttEngine == .sherpaSenseVoice, !SherpaModelManager.shared.isInstalled {
             log.error("SenseVoice 模型未下載", category: "Pipeline")
+            session.lastErrorContext = nil
+            session.errorRecovery = .speechEngine
             session.state = .error(SherpaSTTError.modelMissing.localizedDescription)
-            autoResetState(after: 4.0)
+            autoResetState(after: 6.0)
             return
         }
 
@@ -320,8 +329,10 @@ class VoicePipeline {
         }
         guard SharedAudioEngine.shared.isRunning else {
             log.error("麥克風無法啟動，取消錄音", category: "Pipeline")
-            session.state = .error("無法啟動麥克風，請檢查輸入裝置與麥克風權限")
-            autoResetState(after: 4.0)
+            session.lastErrorContext = nil
+            session.errorRecovery = .microphone
+            session.state = .error(L10n.Errors.micUnavailable)
+            autoResetState(after: 6.0)
             return
         }
 
@@ -649,10 +660,12 @@ class VoicePipeline {
         await prepareContextAndRefine(generation: gen)
     }
 
-    /// 空轉錄：一般情況回 idle；聆聽模式下連續多次（噪音觸發）就停止聆聽並提示
+    /// 空轉錄：一般情況提示沒聽到聲音後回 idle；聆聽模式下連續多次（噪音觸發）就停止聆聽並提示
     private func handleEmptyTranscript() {
         guard isListeningModeEnabled else {
-            returnToIdle()
+            // 不能默默消失：使用者講完卻什麼都沒發生，會以為 App 壞了
+            session.state = .error(L10n.Errors.noSpeechDetected)
+            autoResetState(after: 2.5)
             return
         }
         emptyTranscriptStreak += 1
@@ -817,6 +830,7 @@ class VoicePipeline {
                 session.processedText = sanitizeForTarget(text)
                 if isTerminalTarget {
                     // 終端機一律預覽、不自動確認（貼上即執行，必須使用者確認）
+                    session.previewReason = .terminal
                     session.state = .previewing
                     cancelPreviewAutoConfirm()
                     log.info("目標為終端機，強制預覽", category: "Pipeline")
@@ -961,6 +975,7 @@ class VoicePipeline {
         autoResetTask?.cancel()
         autoResetTask = nil
         session.processedText = ""
+        session.previewReason = nil
         session.state = .processing
         startProcessing { pipeline, gen in
             await pipeline.processWithLLM(generation: gen)
@@ -971,6 +986,7 @@ class VoicePipeline {
     private func startPreviewAutoConfirm() {
         cancelPreviewAutoConfirm()
         let timeout = settingsStore.previewTimeout
+        session.previewDeadline = Date().addingTimeInterval(timeout)
         previewAutoConfirmTask = Task { @MainActor [weak self] in
             do {
                 try await Task.sleep(for: .seconds(timeout))
@@ -982,6 +998,7 @@ class VoicePipeline {
     }
 
     private func cancelPreviewAutoConfirm() {
+        session.previewDeadline = nil
         previewAutoConfirmTask?.cancel()
         previewAutoConfirmTask = nil
     }
@@ -990,6 +1007,7 @@ class VoicePipeline {
     private func startPreviewAutoCancel() {
         cancelPreviewAutoConfirm()
         let timeout = settingsStore.previewTimeout
+        session.previewDeadline = Date().addingTimeInterval(timeout)
         previewAutoConfirmTask = Task { @MainActor [weak self] in
             do {
                 try await Task.sleep(for: .seconds(timeout))
@@ -1016,6 +1034,7 @@ class VoicePipeline {
             log.info("前景 App 已變更（目前: \(current)），不自動注入，改為預覽", category: "Inject")
             // 不排自動確認：自動確認會再次比對失敗，只能由使用者確認或取消
             cancelPreviewAutoConfirm()
+            session.previewReason = .targetChanged
             session.state = .previewing
             return
         }

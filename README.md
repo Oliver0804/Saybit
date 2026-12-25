@@ -123,6 +123,8 @@ supabase → Supabase
 
 預設快捷鍵：`⌥ Space` (Option + 空白鍵)
 
+錄音中按 `Esc` 可取消，不會送 AI，也不會輸入任何文字。處理中可按膠囊上的 ✕，或從選單列取消。
+
 ### Shortcuts 整合
 
 支援 macOS Shortcuts，可串接自動化流程：

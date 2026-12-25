@@ -45,6 +45,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - **Audio threads**: render-thread consumers (`SpeechRecognizer`, `BackgroundSTTEngine`, `WhisperSTTClient`, `SherpaSTTEngine`) read shared state under `UnfairLock` / their own ring buffer; `SilenceDetector` is lock-protected; `SharedAudioEngine.addConsumer` replays the pre-buffer *before* registering. Keep `PreBufferRing`'s "no heap allocation on the render thread" rule.
 - **Auto-learn** is off by default; `DictionaryAutoLearner` refuses numeric/date edits and far Latin edits, and shows an undo notice via `OverlayWindowController.showTransientNotice`.
 - **Hotkey recording** always goes through `GlobalHotKeyManager.startRecording(timeout:completion:)` (10 s auto-cancel, `onRecordingCancelled`); UI must cancel on disappear.
+- **Esc cancels only while `.recording`**: `GlobalHotKeyManager.onEscape` must return `false` in every other state, otherwise Esc is swallowed system-wide. The Rust app registers Esc only during recording (`HotkeyService::sync_escape`).
+- **Capsule layout**: the capsule is wrapped in `.fixedSize()`, so any variable-length `Text` must sit inside `MaxWidthLayout` or it grows past the 900 pt panel and gets clipped. The panel is mostly transparent: `clampPanel` only keeps the capsule itself on screen and `keepCapsuleOnScreen` shifts wide content inward.
 - **iOS keyboard handshake**: `saybit://dictate?source=keyboard` only opens standby when `KeyboardBridge.takeRecentStartCommand` finds a start command ≤ 5 s old; results/partials/selected text are cleared from the App Group after consumption.
 
 ## Build & Run

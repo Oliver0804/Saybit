@@ -220,6 +220,8 @@ pub enum HotkeyAction {
     Main(TriggerAction),
     /// 語音模式 id
     Mode(String),
+    /// 錄音中按 Esc
+    Cancel,
 }
 
 /// 每組要註冊的快捷鍵（純資料，可測）
@@ -275,6 +277,8 @@ pub struct HotkeyService {
     trigger: TriggerMachine,
     repeat: RepeatFilter,
     paused: bool,
+    /// 只在錄音中註冊的 Esc（取消錄音）；平常不能佔用，否則其他 App 收不到 Esc
+    escape: Option<HotKey>,
 }
 
 impl HotkeyService {
@@ -295,6 +299,26 @@ impl HotkeyService {
             trigger: TriggerMachine::new(HotkeyTriggerMode::Toggle),
             repeat: RepeatFilter::default(),
             paused: false,
+            escape: None,
+        }
+    }
+
+    /// 每幀呼叫：錄音中註冊 Esc，離開錄音就還給系統
+    pub fn sync_escape(&mut self, recording: bool) {
+        let want = recording && !recorder_active();
+        if want == self.escape.is_some() {
+            return;
+        }
+        let Some(manager) = &self.manager else { return };
+        if let Some(hk) = self.escape.take() {
+            let _ = manager.unregister(hk);
+            return;
+        }
+        let hk = HotKey::new(None, global_hotkey::hotkey::Code::Escape);
+        // 記下來就算註冊失敗也不會每幀重試；失敗時仍可從系統匣取消
+        self.escape = Some(hk);
+        if let Err(e) = manager.register(hk) {
+            crate::applog::warn("HotKey", format!("Esc 取消鍵註冊失敗：{e}"));
         }
     }
 
@@ -366,6 +390,9 @@ impl HotkeyService {
 
     pub fn handle(&mut self, event: GlobalHotKeyEvent, now: Instant) -> Option<HotkeyAction> {
         let id = event.id();
+        if self.escape.is_some_and(|h| h.id() == id) {
+            return (event.state() == HotKeyState::Pressed).then_some(HotkeyAction::Cancel);
+        }
         if Some(id) == self.main_id {
             let action = match event.state() {
                 HotKeyState::Pressed => self.trigger.on_pressed(now),
