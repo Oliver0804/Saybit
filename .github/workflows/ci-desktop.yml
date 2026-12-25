@@ -9,7 +9,7 @@ on:
       - 'saybit-desktop/**'
       - '.github/workflows/ci-desktop.yml'
   pull_request:
-    branches: [main, feat/desktop-parity]
+    branches: [main]
     paths:
       - 'saybit-desktop/**'
       - '.github/workflows/ci-desktop.yml'
