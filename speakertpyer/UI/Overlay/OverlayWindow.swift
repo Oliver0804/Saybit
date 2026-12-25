@@ -6,6 +6,7 @@
 //
 
 import AppKit
+import Combine
 import SwiftUI
 
 // MARK: - Custom Hosting View (transparent, sizes to SwiftUI content)
@@ -81,18 +82,53 @@ class OverlayWindowController: NSObject {
         }
     }
 
-    func configure(session: TranscriptionSession, settingsStore: SettingsStore, pipeline: VoicePipeline) {
+    func configure(session: TranscriptionSession, settingsStore: SettingsStore, pipeline: VoicePipeline?) {
         self.session = session
         self.settingsStore = settingsStore
         self.pipeline = pipeline
+        idleSettingObserver = settingsStore.$hideCapsuleWhenIdle
+            .dropFirst()
+            .receive(on: DispatchQueue.main) // @Published 在 willSet 發送，下一輪才讀得到新值
+            .sink { [weak self] _ in self?.applyIdleVisibility() }
+        observeSessionState()
     }
 
     func show() {
         if panel == nil {
             setupPanel()
         }
+        applyIdleVisibility()
+    }
+
+    // MARK: - Idle Visibility
+
+    private var idleSettingObserver: AnyCancellable?
+
+    /// 「閒置時隱藏膠囊」：只有真正待命才藏，聆聽、錄音、處理、預覽、結果與錯誤都要看得到
+    static func hidesCapsule(enabled: Bool, state: TranscriptionSession.State) -> Bool {
+        enabled && state == .idle
+    }
+
+    private func applyIdleVisibility() {
         guard let panel else { return }
-        panel.orderFront(nil)
+        if Self.hidesCapsule(enabled: settingsStore?.hideCapsuleWhenIdle ?? false, state: session?.state ?? .idle) {
+            panel.orderOut(nil)
+        } else if !panel.isVisible {
+            panel.orderFrontRegardless()
+        }
+    }
+
+    private func observeSessionState() {
+        guard let session else { return }
+        withObservationTracking {
+            _ = session.state
+        } onChange: { [weak self] in
+            // onChange 在變更前觸發，且只觸發一次：下一輪讀新值並重新訂閱
+            Task { @MainActor in
+                self?.applyIdleVisibility()
+                self?.observeSessionState()
+            }
+        }
     }
 
     func hide() {
@@ -365,21 +401,37 @@ class OverlayWindowController: NSObject {
 
     private func handleCapsuleTap() {
         guard let session else { return }
-        // 引導還沒走完不允許從膠囊開始錄音（停止 / 取消仍可）
         let recordingAllowed = (NSApp.delegate as? AppDelegate)?.isRecordingAllowed ?? true
-        switch session.state {
-        case .idle where !recordingAllowed, .confirming where !recordingAllowed:
+        switch Self.tapResult(state: session.state, action: settingsStore?.capsuleTapAction ?? .record,
+                              recordingAllowed: recordingAllowed) {
+        case .blocked:
             AppLogger.shared.info("引導尚未完成，忽略膠囊點擊", category: "Overlay")
-        case .idle:
-            pipeline?.startListening()
-        case .listening:
-            pipeline?.cancelListening()
-        case .recording:
-            pipeline?.stopRecordingAndProcess()
-        case .confirming:
+        case .startRecording:
             pipeline?.toggleRecording()
-        default:
+        case .stopRecording:
+            pipeline?.stopRecordingAndProcess()
+        case .startListening:
+            pipeline?.startListening()
+        case .cancelListening:
+            pipeline?.cancelListening()
+        case .ignored:
             break
+        }
+    }
+
+    enum TapResult {
+        case startRecording, stopRecording, startListening, cancelListening, blocked, ignored
+    }
+
+    static func tapResult(state: TranscriptionSession.State, action: CapsuleTapAction, recordingAllowed: Bool) -> TapResult {
+        switch state {
+        // 引導還沒走完不允許從膠囊開始錄音（停止 / 取消仍可）
+        case .idle where !recordingAllowed, .confirming where !recordingAllowed: return .blocked
+        case .idle: return action == .record ? .startRecording : .startListening
+        case .listening: return .cancelListening
+        case .recording: return .stopRecording
+        case .confirming: return .startRecording
+        default: return .ignored
         }
     }
 
@@ -535,6 +587,8 @@ class OverlayWindowController: NSObject {
         panel?.setFrame(NSRect(x: x, y: y, width: panelWidth, height: panelHeight), display: true, animate: true)
         panel?.orderFrontRegardless()
         settingsStore?.hasCustomOverlayPosition = false
+        // 開了「閒置時隱藏」：先讓使用者看到新位置再藏回去
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.applyIdleVisibility() }
     }
 
     static func screenUnderMouse() -> NSScreen? {

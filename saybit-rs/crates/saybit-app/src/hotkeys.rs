@@ -7,7 +7,7 @@
 
 use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
-use saybit_core::{HotkeyTriggerMode, Settings};
+use saybit_core::{HotkeyTriggerMode, PipelineState, Settings};
 use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -220,7 +220,7 @@ pub enum HotkeyAction {
     Main(TriggerAction),
     /// 語音模式 id
     Mode(String),
-    /// 錄音中按 Esc
+    /// 錄音或處理中按 Esc
     Cancel,
 }
 
@@ -262,6 +262,11 @@ pub fn plan(settings: &Settings) -> Plan {
     Plan { main, modes, warnings }
 }
 
+/// 只在錄音或處理中攔 Esc
+pub fn escape_cancels(enabled: bool, state: &PipelineState) -> bool {
+    enabled && matches!(state, PipelineState::Recording | PipelineState::Processing)
+}
+
 /// 快捷鍵錄製中：暫停所有全域快捷鍵，讓按鍵送進 egui 視窗
 static RECORDER_ACTIVE: AtomicBool = AtomicBool::new(false);
 
@@ -277,7 +282,7 @@ pub struct HotkeyService {
     trigger: TriggerMachine,
     repeat: RepeatFilter,
     paused: bool,
-    /// 只在錄音中註冊的 Esc（取消錄音）；平常不能佔用，否則其他 App 收不到 Esc
+    /// 只在錄音或處理中註冊的 Esc（取消）；平常不能佔用，否則其他 App 收不到 Esc
     escape: Option<HotKey>,
 }
 
@@ -303,9 +308,9 @@ impl HotkeyService {
         }
     }
 
-    /// 每幀呼叫：錄音中註冊 Esc，離開錄音就還給系統
-    pub fn sync_escape(&mut self, recording: bool) {
-        let want = recording && !recorder_active();
+    /// 每幀呼叫：可取消時註冊 Esc（見 `escape_cancels`），其餘時間還給系統
+    pub fn sync_escape(&mut self, cancellable: bool) {
+        let want = cancellable && !recorder_active();
         if want == self.escape.is_some() {
             return;
         }
@@ -627,6 +632,15 @@ mod tests {
 
     fn ms(base: Instant, n: u64) -> Instant {
         base + Duration::from_millis(n)
+    }
+
+    #[test]
+    fn escape_only_cancels_while_recording_or_processing() {
+        use PipelineState::*;
+        for (state, active) in [(Idle, false), (Listening, false), (Recording, true), (Processing, true), (Previewing, false), (Done, false)] {
+            assert_eq!(escape_cancels(true, &state), active);
+            assert!(!escape_cancels(false, &state));
+        }
     }
 
     #[test]

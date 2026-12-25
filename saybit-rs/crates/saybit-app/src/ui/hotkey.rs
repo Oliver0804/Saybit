@@ -10,7 +10,7 @@ use std::time::Instant;
 
 mod keys {
     pub const HOTKEY: &[&str] = &["快捷鍵", "hotkey", "shortcut", "快捷键", "鍵盤", "keyboard", "錄製", "record"];
-    pub const TRIGGER: &[&str] = &["觸發", "trigger", "toggle", "hold", "按住", "雙擊", "double tap", "說明", "使用方式", "usage"];
+    pub const TRIGGER: &[&str] = &["觸發", "trigger", "toggle", "hold", "按住", "雙擊", "double tap", "說明", "使用方式", "usage", "esc", "取消", "cancel"];
     pub const MODES: &[&str] = &["語音模式", "模式", "mode", "email", "翻譯", "條列", "指令", "instructions"];
     pub const URL: &[&str] = &["url", "raycast", "捷徑", "shortcuts", "stream deck", "saybit://", "其他 App", "other apps"];
     pub const ALL: &[&[&str]] = &[HOTKEY, TRIGGER, MODES, URL];
@@ -148,6 +148,7 @@ fn trigger_card(ui: &mut Ui, s: &mut Settings) {
             ui.radio_value(&mut s.hotkey_trigger_mode, m, trigger_mode_name(m));
             widgets::setting_indent(ui, |ui| widgets::description(ui, &trigger_mode_desc(m)));
         }
+        widgets::setting_toggle(ui, &t("hotkey.escCancel"), Some(&t("hotkey.escCancelDesc")), &mut s.enable_esc_cancel);
     });
 }
 

@@ -41,6 +41,17 @@ pub enum HotkeyTriggerMode {
     DoubleTap,
 }
 
+/// 點一下待命中的膠囊要做什麼
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CapsuleTapAction {
+    /// 直接開始錄音，再點一次結束
+    #[default]
+    Record,
+    /// 進入持續聆聽，偵測到說話才錄音
+    Listen,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum InjectionMode {
@@ -132,6 +143,8 @@ pub struct Settings {
     // 快捷鍵
     pub hotkey: String,
     pub hotkey_trigger_mode: HotkeyTriggerMode,
+    /// 錄音或處理中按 Esc 取消
+    pub enable_esc_cancel: bool,
     pub voice_modes: Vec<VoiceMode>,
 
     // 語音辨識
@@ -169,11 +182,16 @@ pub struct Settings {
     pub injection_mode: InjectionMode,
     pub enable_preview_before_inject: bool,
     pub preview_timeout_secs: f32,
+    /// 預覽逾時自動貼上；false = 一直等到使用者確認或取消
+    pub preview_timeout_auto_insert: bool,
     pub enable_smart_send: bool,
     pub smart_send_delay_secs: f32,
 
     // 介面 / 系統
     pub capsule_scale: f32,
+    pub capsule_tap_action: CapsuleTapAction,
+    /// 閒置時隱藏膠囊
+    pub hide_capsule_when_idle: bool,
     pub overlay_position: Option<(f32, f32)>,
     pub launch_at_login: bool,
     pub enable_auto_update_check: bool,
@@ -194,6 +212,7 @@ impl Default for Settings {
             auto_language_detection: false,
             hotkey: "Ctrl+Alt+Space".into(),
             hotkey_trigger_mode: HotkeyTriggerMode::Toggle,
+            enable_esc_cancel: true,
             voice_modes: default_voice_modes(),
             stt_engine: SttEngineKind::SenseVoice,
             input_device_id: None,
@@ -225,9 +244,12 @@ impl Default for Settings {
             injection_mode: InjectionMode::Paste,
             enable_preview_before_inject: false,
             preview_timeout_secs: 5.0,
+            preview_timeout_auto_insert: true,
             enable_smart_send: false,
             smart_send_delay_secs: 3.0,
             capsule_scale: 1.0,
+            capsule_tap_action: CapsuleTapAction::Record,
+            hide_capsule_when_idle: false,
             overlay_position: None,
             launch_at_login: false,
             enable_auto_update_check: true,
@@ -322,6 +344,21 @@ pub struct TokenUsage {
     pub total_tokens: u32,
 }
 
+/// 引導試錄的結果：只給引導頁顯示，不注入、不進歷史
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct TrialResult {
+    pub transcript: String,
+    /// AI 整理後的文字；沒有 API Key 或 AI 失敗時為 None
+    pub refined: Option<String>,
+    pub ai_error: Option<TrialAiError>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum TrialAiError {
+    NoApiKey,
+    Failed(String),
+}
+
 /// GUI 每一幀讀的快照（pipeline 執行緒寫、GUI 讀）
 #[derive(Debug, Clone, PartialEq)]
 pub struct PipelineSnapshot {
@@ -340,6 +377,8 @@ pub struct PipelineSnapshot {
     pub pending_action: Option<PendingAction>,
     /// 最後一次錯誤可重試（有 transcript）
     pub can_retry: bool,
+    /// 最近一次試錄的結果
+    pub trial: Option<TrialResult>,
 }
 
 impl Default for PipelineSnapshot {
@@ -358,6 +397,7 @@ impl Default for PipelineSnapshot {
             cost_usd: None,
             pending_action: None,
             can_retry: false,
+            trial: None,
         }
     }
 }
@@ -377,6 +417,10 @@ pub enum PipelineCommand {
     /// 預覽中的 pending action：使用者按「建立」
     ConfirmAction,
     RetryLastAction,
+    /// 首次引導試錄：開始／結束
+    ToggleTrial,
+    /// 離開試錄頁：還在錄或處理就取消
+    EndTrial,
     /// 設定已變更（整份新設定）
     SettingsChanged(Arc<Settings>),
     /// API key 變更（重新從 secure_store 讀）

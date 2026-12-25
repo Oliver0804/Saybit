@@ -302,6 +302,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Observable
 
         let onboardingView = OnboardingView(
             settingsStore: settingsStore,
+            pipeline: voicePipeline,
             onComplete: { [weak self] in
                 DispatchQueue.main.async {
                     self?.finishOnboarding(startTutorial: false, closedByUser: false)
@@ -503,13 +504,20 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, Observable
         }
     }
 
+    static func escapeCancels(enabled: Bool, state: TranscriptionSession.State) -> Bool {
+        enabled && (state == .recording || state == .processing)
+    }
+
     private func configureHotkeyCallbacks() {
-        // 只在錄音中攔 Esc；處理中不攔，免得使用者在別的 App 按 Esc 時弄丟已經說完的內容
+        // 只在錄音或處理中攔 Esc，其餘時間一律交還給前景 App
         hotKeyManager?.onEscape = { [weak self] in
-            guard let pipeline = self?.voicePipeline, pipeline.session.state == .recording else { return false }
+            guard let self, let pipeline = self.voicePipeline else { return false }
+            let state = pipeline.session.state
+            guard Self.escapeCancels(enabled: self.settingsStore.enableEscCancel, state: state) else { return false }
             pipeline.cancelRecording()
             OverlayWindowController.shared.showTransientNotice(
-                text: L10n.Overlay.recordingCancelled, icon: "xmark.circle", duration: 1.5
+                text: state == .recording ? L10n.Overlay.recordingCancelled : L10n.Overlay.processingCancelled,
+                icon: "xmark.circle", duration: 1.5
             )
             return true
         }

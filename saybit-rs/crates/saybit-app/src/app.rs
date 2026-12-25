@@ -255,17 +255,14 @@ impl SaybitApp {
         }
     }
 
-    /// 會注入文字的命令：Saybit 在前景時先把焦點還給外部 App（等 250 ms），在背景執行緒做免得卡 UI
+    /// 需要正確前景 App 的命令：Saybit 在前景時（點膠囊會搶走焦點）先還給外部 App（等 250 ms），
+    /// 在背景執行緒做免得卡 UI
     fn send_after_refocus(&self, cmd: PipelineCommand) {
         let Some(p) = self.state.pipeline.clone() else { return };
-        if cfg!(target_os = "macos") {
-            std::thread::spawn(move || {
-                platform::refocus_last_external_if_self_front();
-                p.send(cmd);
-            });
-        } else {
+        std::thread::spawn(move || {
+            platform::refocus_last_external_if_self_front();
             p.send(cmd);
-        }
+        });
     }
 
     /// 開始類命令要擋引導未完成；停止類永遠放行
@@ -381,6 +378,7 @@ impl SaybitApp {
         o.scale = self.applied.capsule_scale;
         o.smart_send = self.applied.enable_smart_send;
         o.recording_allowed = self.onboarding.is_none();
+        o.tap_action = self.applied.capsule_tap_action;
         o.supports_actions = !self.smoke && platform::supports_actions();
     }
 
@@ -467,9 +465,11 @@ impl SaybitApp {
             }
             HotkeyAction::Main(TriggerAction::Stop) => self.send(PipelineCommand::StopRecording),
             HotkeyAction::Cancel => {
-                if self.is_recording() {
+                let state = self.snapshot().state;
+                if crate::hotkeys::escape_cancels(self.applied.enable_esc_cancel, &state) {
                     self.send(PipelineCommand::CancelRecording);
-                    self.show_toast(t("overlay.recordingCancelled"));
+                    let recording = state == PipelineState::Recording;
+                    self.show_toast(t(if recording { "overlay.recordingCancelled" } else { "overlay.processingCancelled" }));
                 }
             }
             HotkeyAction::Mode(id) => {
@@ -547,6 +547,10 @@ impl SaybitApp {
         self.state.settings.overlay_position = None;
         self.state.settings_dirty = true;
         self.overlay_wanted = true;
+        if self.applied.hide_capsule_when_idle {
+            // 膠囊藏著時用提示讓使用者看到新位置
+            self.show_toast(t("overlay.resetPosition"));
+        }
         if let Some(ctx) = CTX.get() {
             ctx.request_repaint_of(overlay::overlay_id());
         }
@@ -647,6 +651,14 @@ impl SaybitApp {
                     self.state.settings.overlay_position = Some((p.x, p.y));
                     self.state.settings_dirty = true;
                 }
+                // macOS 由 NSWorkspace 通知追蹤，其他平台要在點擊前自己看一次
+                OverlayAction::RememberExternal => {
+                    if !cfg!(target_os = "macos") {
+                        std::thread::spawn(|| {
+                            platform::foreground_app();
+                        });
+                    }
+                }
                 OverlayAction::NotAllowed => self.show_toast(t("onboarding.notDone")),
             }
         }
@@ -657,6 +669,7 @@ impl SaybitApp {
             match o {
                 OnboardingOutcome::SettingsChanged => self.state.settings_dirty = true,
                 OnboardingOutcome::SecretsChanged => self.state.secrets_dirty = true,
+                OnboardingOutcome::Trial(cmd) => self.send(cmd),
                 OnboardingOutcome::Finished => {
                     self.onboarding = None;
                     self.sync_overlay_settings();
@@ -732,7 +745,9 @@ impl SaybitApp {
     }
 
     fn want_overlay(&self) -> bool {
-        self.overlay_wanted || self.overlay.lock().toast_active()
+        let o = self.overlay.lock();
+        let hidden = overlay::hides_capsule(self.applied.hide_capsule_when_idle, &o.snapshot.state);
+        (self.overlay_wanted && !hidden) || o.toast_active()
     }
 }
 
@@ -749,6 +764,7 @@ impl eframe::App for SaybitApp {
                 self.apply_root_visibility(ctx, false);
             } else {
                 // 引導視窗關掉：這次先不引導（允許錄音），下次啟動再顯示
+                self.send(PipelineCommand::EndTrial);
                 self.onboarding = None;
                 self.sync_overlay_settings();
                 self.state.show_settings = false;
@@ -770,9 +786,9 @@ impl eframe::App for SaybitApp {
         }
 
         self.handle_pipeline_events();
-        let recording = self.is_recording();
+        let cancellable = crate::hotkeys::escape_cancels(self.applied.enable_esc_cancel, &self.snapshot().state);
         if let Some(h) = &mut self.hotkeys {
-            h.sync_escape(recording);
+            h.sync_escape(cancellable);
         }
         if self.state.pipeline.is_some() {
             // 錄音中持續取音量（pipeline 也會叫醒，這裡保底）
@@ -829,8 +845,9 @@ impl eframe::App for SaybitApp {
 
         if self.root_visible {
             ui.painter().rect_filled(ui.max_rect(), 0.0, crate::theme::PANEL);
+            let snapshot = self.snapshot();
             if let Some(onb) = &mut self.onboarding {
-                let outcomes = onb.ui(ui, &mut self.state.settings);
+                let outcomes = onb.ui(ui, &mut self.state.settings, &snapshot);
                 if !outcomes.is_empty() {
                     self.handle_onboarding_outcomes(&ctx, outcomes);
                 }
@@ -958,7 +975,7 @@ impl SmokeState {
             self.last_slot = Some(slot);
             self.shot_taken = false;
             if let Some(o) = onboarding {
-                o.set_step_index(slot / 2 % 5);
+                o.set_step_index(slot / 2 % 6);
             }
         }
         // 每個狀態顯示 1.2 秒後截圖（等視窗尺寸穩定）
