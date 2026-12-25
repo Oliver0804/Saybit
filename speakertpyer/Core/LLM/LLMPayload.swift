@@ -69,9 +69,11 @@ struct OpenRouterChatRequest: Encodable {
     let model: String
     let messages: [ChatMessage]
     let stream: Bool
-    let temperature: Double
+    let temperature: Double?
     let streamOptions: StreamOptions?
     let maxTokens: Int?
+    /// OpenAI 推理模型不收 max_tokens，要改用這個欄位
+    var maxCompletionTokens: Int? = nil
     let frequencyPenalty: Double?
     let presencePenalty: Double?
     let topP: Double?
@@ -93,6 +95,7 @@ struct OpenRouterChatRequest: Encodable {
         case model, messages, stream, temperature
         case streamOptions = "stream_options"
         case maxTokens = "max_tokens"
+        case maxCompletionTokens = "max_completion_tokens"
         case frequencyPenalty = "frequency_penalty"
         case presencePenalty = "presence_penalty"
         case topP = "top_p"
@@ -103,9 +106,10 @@ struct OpenRouterChatRequest: Encodable {
         try container.encode(model, forKey: .model)
         try container.encode(messages, forKey: .messages)
         try container.encode(stream, forKey: .stream)
-        try container.encode(temperature, forKey: .temperature)
+        try container.encodeIfPresent(temperature, forKey: .temperature)
         try container.encodeIfPresent(streamOptions, forKey: .streamOptions)
         try container.encodeIfPresent(maxTokens, forKey: .maxTokens)
+        try container.encodeIfPresent(maxCompletionTokens, forKey: .maxCompletionTokens)
         try container.encodeIfPresent(frequencyPenalty, forKey: .frequencyPenalty)
         try container.encodeIfPresent(presencePenalty, forKey: .presencePenalty)
         try container.encodeIfPresent(topP, forKey: .topP)

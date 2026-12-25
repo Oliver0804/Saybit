@@ -138,7 +138,7 @@ final class MobileVoicePipeline {
 
         // ── 前置檢查 ──
         let provider = settingsStore.selectedProvider
-        if provider.requiresAPIKey, KeychainHelper.loadAPIKey(for: provider.id) == nil {
+        if settingsStore.isAPIKeyMissing {
             fail(L10n.Errors.noAPIKey(provider.name))
             return
         }
@@ -384,7 +384,7 @@ final class MobileVoicePipeline {
 
     private func process() {
         setProcessing()
-        session.modelName = settingsStore.selectedModel
+        session.modelName = settingsStore.enableRawTextOnly ? "" : settingsStore.selectedModel
         let request = RefineRequest(
             transcript: session.rawTranscript,
             selectedText: selectedText,
@@ -582,7 +582,7 @@ final class MobileVoicePipeline {
         case .text(let result):
             records.saveTranscription(
                 rawTranscript: text, processedText: result, appName: "捷徑",
-                durationSec: 0, modelName: settingsStore.selectedModel,
+                durationSec: 0, modelName: settingsStore.enableRawTextOnly ? "" : settingsStore.selectedModel,
                 promptTokens: 0, completionTokens: 0, totalTokens: 0
             )
             return result

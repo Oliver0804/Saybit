@@ -134,6 +134,11 @@ fn is_local_host(host: &url::Host<&str>) -> bool {
 }
 
 /// `validate_base_url` 的中文說明（Ok 回 None）
+/// 端點在本機 / 區網（本地模型首次載入較久，逾時要放寬）
+pub fn is_local_endpoint(raw: &str) -> bool {
+    url::Url::parse(raw.trim()).ok().and_then(|u| u.host().map(|h| is_local_host(&h))).unwrap_or(false)
+}
+
 pub fn base_url_validation_message(v: BaseUrlValidation, url: &str) -> Option<String> {
     match v {
         BaseUrlValidation::Ok => None,

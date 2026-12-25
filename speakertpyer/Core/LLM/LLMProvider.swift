@@ -39,7 +39,11 @@ struct LLMProvider: Codable, Identifiable, Hashable {
         keyPlaceholder = try container.decode(String.self, forKey: .keyPlaceholder)
         modelHint = try container.decode(String.self, forKey: .modelHint)
         isBuiltIn = try container.decode(Bool.self, forKey: .isBuiltIn)
-        requiresAPIKey = try container.decodeIfPresent(Bool.self, forKey: .requiresAPIKey) ?? true
+        // 自訂端點（vLLM、llama.cpp 等自架服務）常常不需要 key：一律選填，有填就送。
+        // 舊版存成必填，讀取時一併修正。
+        requiresAPIKey = isBuiltIn
+            ? (try container.decodeIfPresent(Bool.self, forKey: .requiresAPIKey) ?? true)
+            : false
     }
 
     /// 申請 API Key 的網頁（只有內建雲端服務商有）
@@ -200,8 +204,41 @@ struct LLMProvider: Codable, Identifiable, Hashable {
             extraHeaders: [:],
             keyPlaceholder: "...",
             modelHint: "",
-            isBuiltIn: false
+            isBuiltIn: false,
+            requiresAPIKey: false
         )
+    }
+
+    /// 把使用者貼上的 Base URL 補成 chat/completions 端點。各家文件多半只寫到 `/v1`，直接用會 404。
+    /// - `https://host` → `https://host/v1/chat/completions`
+    /// - `https://host/v1`、`…/v1/models` → `https://host/v1/chat/completions`
+    /// - 已是完整端點則原樣保留（含 `?api-version=` 之類的 query）
+    nonisolated static func normalizeChatURL(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard var comps = URLComponents(string: trimmed),
+              comps.scheme != nil, let host = comps.host, !host.isEmpty else { return trimmed }
+        var path = comps.percentEncodedPath
+        while path.hasSuffix("/") { path.removeLast() }
+        if path.hasSuffix("/models") { path.removeLast("/models".count) }
+        if !path.hasSuffix("/chat/completions") {
+            path = (path.isEmpty ? "/v1" : path) + "/chat/completions"
+        }
+        comps.percentEncodedPath = path
+        return comps.string ?? trimmed
+    }
+
+    /// `scheme://host[:port]`；解析不出來就原樣回傳
+    nonisolated static func origin(of raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let comps = URLComponents(string: trimmed),
+              let scheme = comps.scheme, let host = comps.host, !host.isEmpty else { return trimmed }
+        return "\(scheme)://\(host)" + (comps.port.map { ":\($0)" } ?? "")
+    }
+
+    /// 端點在本機 / 區網：本地模型首次載入可能要一兩分鐘，逾時要放寬
+    nonisolated var isLocalEndpoint: Bool {
+        guard let host = URLComponents(string: baseURL)?.host else { return false }
+        return Self.isLocalHost(host)
     }
 
     // MARK: - Base URL Validation
@@ -285,7 +322,8 @@ struct LLMProvider: Codable, Identifiable, Hashable {
 
     /// 從任何 OpenAI 相容的 /v1/models 端點抓取可用模型清單。
     /// 適用：OpenAI、DeepSeek、OpenRouter、Groq、Together 等。
-    static func fetchOpenAIModels(provider: LLMProvider) async throws -> [String] {
+    /// - Parameter apiKey: 尚未儲存的 key（設定頁輸入中）；nil 則讀 Keychain
+    static func fetchOpenAIModels(provider: LLMProvider, apiKey: String? = nil) async throws -> [String] {
         guard let url = provider.modelsEndpoint else {
             throw NSError(domain: "LLMProvider", code: -1,
                           userInfo: [NSLocalizedDescriptionKey: "無法解析 models 端點：\(provider.baseURL)"])
@@ -297,7 +335,7 @@ struct LLMProvider: Codable, Identifiable, Hashable {
         }
         var request = URLRequest(url: url)
         request.timeoutInterval = 15
-        if let key = KeychainHelper.loadAPIKey(for: provider.id), !key.isEmpty {
+        if let key = apiKey ?? KeychainHelper.loadAPIKey(for: provider.id), !key.isEmpty {
             request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         }
         for (k, v) in provider.extraHeaders {

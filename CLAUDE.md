@@ -41,6 +41,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - **URL scheme / Intents are gated**: `AppDelegate` resolves the sender via `keySenderPIDAttr`; unknown senders get an NSAlert, remembered in `settingsStore.urlSchemeAllowedSenders`; `enableURLSchemeControl` turns it off; onboarding-in-progress blocks recording. `settings` is exempt.
 - **Logging**: anything containing transcript / selected text / LLM output / dictionary terms goes through `AppLogger.sensitive(_:category:)` (memory only; disk + export show `[內容已遮罩, N 字]`) or is truncated to length + 20 chars. Never log API keys.
 - **LLM request hygiene**: `LLMProvider.validateBaseURL` rejects non-https remote endpoints before the key is read; `existing_text` / `screen_context` are wrapped in tags and the system prompt carries `SystemPrompts.dataIsolationRule`; stream Tasks set `continuation.onTermination` and cancellation surfaces as `CancellationError` (pipelines must check `Task.isCancelled` before writing `.error`).
+- **LLM failure never loses the transcript**: without selected text, a failed/empty LLM call puts the raw transcript in `.previewing` (`session.rawFallbackReason` / Rust `raw_fallback`), saved to history first, never auto-confirmed or Smart Sent; with selected text it stays `.error` + retry (the transcript is an instruction). Provider quirks (rejected params, leading `<think>`) live in `LLMCompatibility.swift` / `llm/compat.rs` — keep the two in sync.
+- **Processing modes** (both off by default; Swift `enableRawTextOnly` / `enableFastMode`, Rust `raw_text_only` / `enable_fast_mode`): decided only in `TextRefiner.refine` / `refiner::refine`. Raw text only returns the dictionary-corrected transcript and must never reach an LLM, provider settings or the key store — new key checks go through `settingsStore.isAPIKeyMissing`, and any new LLM feature must be disabled in it. Fast mode skips Stage 1 only.
 - **Core Data**: `Persistence` never deletes a store on load failure — corrupt stores are moved to `Saybit/corrupt-<ts>/` and `PersistenceController.pendingUserNotice` is shown by `AppDelegate`; non-corruption errors fall back to an in-memory store. Use `saveOrRollback`.
 - **Audio threads**: render-thread consumers (`SpeechRecognizer`, `BackgroundSTTEngine`, `WhisperSTTClient`, `SherpaSTTEngine`) read shared state under `UnfairLock` / their own ring buffer; `SilenceDetector` is lock-protected; `SharedAudioEngine.addConsumer` replays the pre-buffer *before* registering. Keep `PreBufferRing`'s "no heap allocation on the render thread" rule.
 - **Auto-learn** is off by default; `DictionaryAutoLearner` refuses numeric/date edits and far Latin edits, and shows an undo notice via `OverlayWindowController.showTransientNotice`.
@@ -59,6 +61,9 @@ mcp__XcodeBuildMCP__build_macos
 
 # Build & Run
 mcp__XcodeBuildMCP__build_run_macos
+
+# Unit tests without launching the app or touching the user's logs / history / settings
+scripts/test-isolated.sh
 
 # Kill running instance before relaunch
 pkill -f "speakertpyer"

@@ -119,6 +119,8 @@ pub static STRINGS: &[(&str, [&str; 4])] = &[
     ("onb.choiceCloudDesc", ["品質最好、速度快。用你自己的 API Key 按量計費，每次不到 1 分錢；語音內容會送到你選的服務商。", "质量最好、速度快。用你自己的 API Key 按量计费，每次不到 1 分钱；语音内容会发送到你选的服务商。", "Best quality and fast. Uses your own API key, pay-per-use (a fraction of a cent per request). Your speech text is sent to the provider you choose.", "最高品質で高速。自分の API Key で従量課金（1 回 1 円未満）。音声テキストは選んだプロバイダーに送られます。"]),
     ("onb.choiceServerTitle", ["自架伺服器（Ollama / LM Studio）", "自建服务器（Ollama / LM Studio）", "Self-hosted server (Ollama / LM Studio)", "セルフホスト（Ollama / LM Studio）"]),
     ("onb.choiceServerDesc", ["進階選項：先選這個，完成引導後到「設定 → AI 引擎」填入伺服器位址。", "进阶选项：先选这个，完成引导后到「设置 → AI 引擎」填入服务器地址。", "Advanced: pick this now, then enter the server address in Settings → AI Engine after setup.", "上級者向け：これを選び、セットアップ後に「設定 → AI エンジン」でサーバーアドレスを入力します。"]),
+    ("onb.choiceRawTitle", ["不使用 AI（僅原文）", "不使用 AI（仅原文）", "No AI (raw text only)", "AI を使わない（文字起こしのみ）"]),
+    ("onb.choiceRawDesc", ["辨識完直接輸入文字，不需要 API Key。不會去除贅字、調整語氣或翻譯。", "识别完直接输入文字，不需要 API Key。不会去除赘字、调整语气或翻译。", "Types the recognized text as is; no API key needed. No filler removal, tone changes or translation.", "認識したテキストをそのまま入力します。API Key は不要です。言い淀みの除去、口調の調整、翻訳は行いません。"]),
     ("onb.keyStep1", ["到 {provider} 網站註冊帳號（免費）", "到 {provider} 网站注册账号（免费）", "Create a free account at {provider}", "{provider} のサイトでアカウントを作成（無料）"]),
     ("onb.keyStep2", ["建立一把 API Key，複製整串（通常只會顯示一次）", "创建一个 API Key，复制整串（通常只会显示一次）", "Create an API key and copy the whole string (it is usually shown only once)", "API Key を作成し、全体をコピー（通常は一度しか表示されません）"]),
     ("onb.keyStep3", ["貼到下面的欄位，按「儲存並測試」", "粘贴到下面的输入框，点「保存并测试」", "Paste it below and click \"Save & Test\"", "下の欄に貼り付けて「保存してテスト」を押す"]),

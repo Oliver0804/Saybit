@@ -140,6 +140,8 @@ pub(crate) struct Core {
     /// ConfirmAction 成功後注入要不要比對前景
     action_verify: bool,
     last_error: Option<ErrorContext>,
+    /// 預覽 / 注入中的是 AI 失敗後的原始辨識文字（歷史已先存過）
+    raw_fallback: bool,
     listening_enabled: bool,
     listen_grace_until: Option<Instant>,
     empty_streak: u32,
@@ -239,6 +241,7 @@ impl Core {
             preview_after_fg_change: false,
             action_verify: false,
             last_error: None,
+            raw_fallback: false,
             listening_enabled: false,
             listen_grace_until: None,
             empty_streak: 0,
@@ -644,7 +647,11 @@ impl Core {
         // 前置檢查（失敗時從 .error 回 idle 會停止聆聽模式，避免無限循環）
         // 試錄沒有 Key 也能跑，只顯示辨識結果
         let provider = crate::llm::providers::selected(&self.settings);
-        if !trial && provider.requires_api_key && self.shared.api_key(&provider.id).is_none_or(|k| k.trim().is_empty()) {
+        if !trial
+            && !self.settings.raw_text_only
+            && provider.requires_api_key
+            && self.shared.api_key(&provider.id).is_none_or(|k| k.trim().is_empty())
+        {
             self.error(format!("未設定 {} API Key，請在設定中輸入", provider.name), Duration::from_secs(3), now);
             return;
         }
@@ -684,7 +691,7 @@ impl Core {
         self.snap.usage = TokenUsage::default();
         self.snap.cost_usd = None;
         self.snap.app_context = ctx;
-        self.snap.model_name = self.settings.selected_model.clone();
+        self.snap.model_name = if self.settings.raw_text_only { String::new() } else { self.settings.selected_model.clone() };
         self.snap.recording_started_at = Some(now);
         self.snap.audio_level = 0.0;
         self.recording_ended_at = None;
@@ -819,6 +826,11 @@ impl Core {
         }
         self.empty_streak = 0;
         if self.trial {
+            // 僅原文：辨識結果就是最終輸出，不標成「AI 整理後」，也不提示缺 Key
+            if self.settings.raw_text_only {
+                self.finish_trial(None, None, now);
+                return;
+            }
             let provider = crate::llm::providers::selected(&self.settings);
             if provider.requires_api_key && self.shared.api_key(&provider.id).is_none_or(|k| k.trim().is_empty()) {
                 self.finish_trial(None, Some(TrialAiError::NoApiKey), now);
@@ -849,11 +861,12 @@ impl Core {
     // ───────────────────────── LLM ─────────────────────────
 
     fn start_refine(&mut self) {
+        self.raw_fallback = false;
         self.set_state(PipelineState::Processing);
         let (gen, job) = self.next_job();
         let token = CancelToken::new();
         self.processing_cancel = Some(token.clone());
-        self.snap.model_name = self.settings.selected_model.clone();
+        self.snap.model_name = if self.settings.raw_text_only { String::new() } else { self.settings.selected_model.clone() };
         let req = RefineRequest {
             transcript: self.snap.raw_transcript.clone(),
             selected_text: self.snap.app_context.selected_text.clone(),
@@ -867,7 +880,8 @@ impl Core {
         let tx = self.internal_tx.clone();
         Self::spawn_worker("refine", move || {
             let provider = crate::llm::providers::selected(&settings);
-            let key = shared.api_key(&provider.id);
+            // 僅原文模式不讀金鑰庫
+            let key = if settings.raw_text_only { None } else { shared.api_key(&provider.id) };
             let ptx = tx.clone();
             let result = shared.refine(&settings, key.as_deref(), &req, &token, &mut |text: &str| {
                 let _ = ptx.send(Internal::LlmPartial { gen, job, text: text.to_string() });
@@ -949,13 +963,18 @@ impl Core {
                 if crate::llm::client::is_cancelled(&e) {
                     return;
                 }
-                if let Some(re) = e.downcast_ref::<RefinerError>() {
+                if let Some(re @ RefinerError::ActionFailed(_)) = e.downcast_ref::<RefinerError>() {
                     let msg = re.to_string();
                     self.error(msg, Duration::from_secs(3), now);
                     return;
                 }
                 let msg = crate::llm::refiner::friendly_error(&e);
                 log(LogLevel::Error, "LLM", format!("LLM 錯誤: {msg} ({e})"));
+                // 有選取文字時口述內容是「指令」，貼上會蓋掉選取的文字：只顯示錯誤並提供重試
+                if self.snap.app_context.selected_text.as_deref().unwrap_or("").is_empty() {
+                    self.preview_raw_transcript(&msg, now);
+                    return;
+                }
                 self.last_error = Some(ErrorContext {
                     transcript: self.snap.raw_transcript.clone(),
                     app_context: self.snap.app_context.clone(),
@@ -963,6 +982,23 @@ impl Core {
                 self.error(msg, Duration::from_secs(5), now);
             }
         }
+    }
+
+    /// AI 處理失敗：不能讓使用者剛說的話消失。把原始辨識文字放進預覽，由使用者決定輸入、重新生成或取消
+    fn preview_raw_transcript(&mut self, reason: &str, now: Instant) {
+        log(LogLevel::Info, "Pipeline", "AI 處理失敗，改以原始辨識文字預覽");
+        let raw = crate::dictionary::apply(&self.snap.raw_transcript, &self.shared.dictionary());
+        self.snap.processed_text = self.sanitize_for_target(&raw);
+        // 這段文字沒有經過模型
+        self.snap.model_name.clear();
+        self.snap.usage = TokenUsage::default();
+        self.snap.cost_usd = None;
+        self.raw_fallback = true;
+        // 先存歷史：即使使用者取消或直接開始下一段錄音，也找得回來
+        self.save_history(now);
+        self.preview_deadline = None;
+        self.set_state(PipelineState::Previewing);
+        self.toast(&format!("未經 AI 整理：{reason}"));
     }
 
     fn preview_at(&self, now: Instant) -> Instant {
@@ -1085,14 +1121,22 @@ impl Core {
         match result {
             Ok(()) => {
                 log(LogLevel::Info, "Inject", format!("文字已注入 (mode={:?})", self.settings.injection_mode));
-                self.save_history(now);
+                if !self.raw_fallback {
+                    self.save_history(now);
+                }
                 self.emit(PipelineEvent::Injected);
                 let terminal = self.is_terminal_target();
-                if self.settings.enable_smart_send && (terminal || self.preview_after_fg_change) {
+                if self.settings.enable_smart_send && (terminal || self.preview_after_fg_change || self.raw_fallback) {
                     log(
                         LogLevel::Info,
                         "SmartSend",
-                        if terminal { "目標為終端機，停用 Smart Send" } else { "前景曾切換，停用 Smart Send" },
+                        if terminal {
+                            "目標為終端機，停用 Smart Send"
+                        } else if self.raw_fallback {
+                            "本次為原始辨識文字，停用 Smart Send"
+                        } else {
+                            "前景曾切換，停用 Smart Send"
+                        },
                     );
                     self.auto_reset(Duration::from_secs(2), now);
                 } else if self.settings.enable_smart_send {

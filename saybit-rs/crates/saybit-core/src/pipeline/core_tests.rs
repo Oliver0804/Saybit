@@ -523,8 +523,39 @@ fn pipeline_max_recording_and_silence_auto_stop() {
 }
 
 #[test]
-fn pipeline_llm_error_then_retry() {
+fn pipeline_llm_error_previews_raw_transcript() {
+    let mut h = H::new(|s| s.enable_smart_send = true);
+    for e in [LlmError::Network("connection refused".into()).into(), RefinerError::EmptyResponse.into()] {
+        h.p.refine_results.lock().push_back(Err(e));
+    }
+    h.cmd(toggle());
+    h.cmd(toggle());
+    h.pump_until(|c| c.snapshot().state == PipelineState::Previewing);
+    assert_eq!(h.core.snapshot().processed_text, "你好");
+    // 取消前就已存進歷史；不會自動輸入，也不會逾時消失
+    assert_eq!(h.p.history.lock().len(), 1);
+    assert_eq!(h.p.history.lock()[0].model_name, "");
+    h.advance(Duration::from_secs(60));
+    assert_eq!(h.state(), PipelineState::Previewing);
+    assert!(h.p.injected.lock().is_empty());
+    // 重新生成又失敗（空回應）→ 一樣保留原文，再由使用者確認輸入
+    h.cmd(PipelineCommand::Regenerate);
+    h.pump_until(|c| c.snapshot().state == PipelineState::Previewing);
+    let saved = h.p.history.lock().len();
+    h.cmd(PipelineCommand::ConfirmInject);
+    h.pump_until(|c| c.inject_cancel.is_none() && c.snapshot().state == PipelineState::Done);
+    assert_eq!(h.p.injected.lock()[0].0, "你好");
+    assert_eq!(h.p.history.lock().len(), saved, "輸入時不重複記錄");
+    h.advance(Duration::from_secs(10));
+    assert!(h.p.enters.lock().is_empty(), "未經整理的原文不自動送出");
+}
+
+#[test]
+fn pipeline_llm_error_with_selection_then_retry() {
     let mut h = H::new(|_| {});
+    // 有選取文字：口述是指令，不能拿來覆蓋選取內容
+    h.p.fg.lock().selected_text = Some("選取的文字".into());
+    *h.p.selected.lock() = Some("選取的文字".into());
     h.p.refine_results.lock().push_back(Err(LlmError::Http { status: 500, detail: String::new() }.into()));
     h.cmd(toggle());
     h.cmd(toggle());
@@ -554,6 +585,13 @@ fn pipeline_prerequisite_failures() {
     *h.p.api_key.lock() = None;
     h.cmd(toggle());
     assert_eq!(h.state(), PipelineState::Recording);
+
+    // 僅原文模式不呼叫 AI，也不需要 key
+    let mut h = H::new(|s| s.raw_text_only = true);
+    *h.p.api_key.lock() = None;
+    h.cmd(toggle());
+    assert_eq!(h.state(), PipelineState::Recording);
+    assert_eq!(h.core.snapshot().model_name, "");
 
     let mut h = H::new(|_| {});
     *h.p.stt_unavailable.lock() = Some("SenseVoice 模型未下載".into());
@@ -727,6 +765,20 @@ fn pipeline_trial_works_without_api_key_and_reports_ai_failure() {
     assert_eq!(trial.transcript, "你好");
     assert!(matches!(trial.ai_error, Some(TrialAiError::Failed(_))));
     assert!(!h.core.snapshot().can_retry, "試錄失敗不能從膠囊重試，否則會變成真的輸入");
+}
+
+#[test]
+fn pipeline_trial_in_raw_text_only_shows_transcript_without_ai() {
+    for key in [None, Some("sk-test".to_string())] {
+        let mut h = H::new(|s| s.raw_text_only = true);
+        *h.p.api_key.lock() = key;
+        h.cmd(PipelineCommand::ToggleTrial);
+        h.cmd(PipelineCommand::ToggleTrial);
+        h.pump_state(PipelineState::Done);
+        let trial = h.core.snapshot().trial.clone().unwrap();
+        assert_eq!(trial, TrialResult { transcript: "你好".into(), refined: None, ai_error: None });
+        assert_eq!(h.p.refine_calls.load(Ordering::SeqCst), 0);
+    }
 }
 
 #[test]

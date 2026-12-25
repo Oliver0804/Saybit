@@ -23,7 +23,7 @@ struct OnboardingView: View {
     @State private var accessibilityGranted = false
 
     // AI 方式
-    private enum AIChoice { case cloud, local, server }
+    private enum AIChoice { case cloud, local, server, rawOnly }
     @State private var aiChoice: AIChoice = .cloud
 
     // API Key
@@ -149,6 +149,7 @@ struct OnboardingView: View {
     }
 
     private func initialChoice() -> AIChoice {
+        if settingsStore.enableRawTextOnly { return .rawOnly }
         switch settingsStore.selectedProviderID {
         case AppleOnDeviceLLM.providerID: return .local
         case "ollama", "lmstudio": return .server
@@ -327,6 +328,8 @@ struct OnboardingView: View {
                 .foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
+            // 選項較多、說明長的語言會超過視窗高度，用捲動避免被切掉
+            ScrollView { VStack(spacing: 14) {
             choiceCard(.cloud, icon: "cloud.fill",
                        title: L10n.Onboarding.choiceCloudTitle,
                        description: L10n.Onboarding.choiceCloudDesc,
@@ -343,7 +346,11 @@ struct OnboardingView: View {
                        description: L10n.Onboarding.choiceServerDesc,
                        status: nil, statusOK: true)
 
-            Spacer(minLength: 0)
+            choiceCard(.rawOnly, icon: "text.quote",
+                       title: L10n.Onboarding.choiceRawTitle,
+                       description: L10n.Onboarding.choiceRawDesc,
+                       status: nil, statusOK: true)
+            } }
         }
     }
 
@@ -390,7 +397,10 @@ struct OnboardingView: View {
 
     private func selectChoice(_ choice: AIChoice) {
         aiChoice = choice
+        settingsStore.enableRawTextOnly = choice == .rawOnly
         switch choice {
+        case .rawOnly:
+            break // 不使用服務商，保留原本的選擇供日後切回
         case .local:
             settingsStore.selectedProviderID = AppleOnDeviceLLM.providerID
             settingsStore.selectedModel = LLMProvider.defaultModel(for: AppleOnDeviceLLM.providerID) ?? AppleOnDeviceLLM.providerID

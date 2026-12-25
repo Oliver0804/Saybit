@@ -302,6 +302,7 @@ pub fn show(ui: &mut Ui, state: &mut AppState) {
 fn transcript_card(ui: &mut Ui, state: &mut AppState) {
     let busy = state.ui.transcribe.task.is_some();
     let mut do_summarize = false;
+    let raw_only = state.settings.raw_text_only;
     widgets::card(ui, |ui| {
         let tr = &mut state.ui.transcribe;
         ui.horizontal(|ui| {
@@ -325,7 +326,14 @@ fn transcript_card(ui: &mut Ui, state: &mut AppState) {
                 }
             }
             let summarizing = tr.notes_task.is_some();
-            if ui.add_enabled(!busy && !summarizing, egui::Button::new(format!("✨ {}", t("transcribe.summarize")))).clicked() {
+            let mut summarize_btn = ui.add_enabled(
+                !busy && !summarizing && !raw_only,
+                egui::Button::new(format!("✨ {}", t("transcribe.summarize"))),
+            );
+            if raw_only {
+                summarize_btn = summarize_btn.on_disabled_hover_text(t("api.rawOnlyNoSummary"));
+            }
+            if summarize_btn.clicked() {
                 do_summarize = true;
             }
         });

@@ -89,6 +89,13 @@ final class TextRefiner {
         if transcript != request.transcript {
             log.sensitive("字典替換: \(request.transcript.prefix(60)) → \(transcript.prefix(60))", category: "LLM", level: .info)
         }
+        // ── 僅原文模式：不呼叫 LLM，也不碰服務商設定與 API Key ──
+        if settingsStore.enableRawTextOnly {
+            try Task.checkCancellation()
+            log.info("僅原文模式，不呼叫 LLM", category: "LLM")
+            lastUnhandledTranscript = nil
+            return .text(transcript)
+        }
         let nonEmptySelectedText = request.selectedText.flatMap { $0.isEmpty ? nil : $0 }
         let hasSelectedText = nonEmptySelectedText != nil
         let skills = records.loadSnippets() ?? [:]
@@ -114,6 +121,12 @@ final class TextRefiner {
             systemPrompt = SystemPrompts.forStyle(style)
             contentForLLM = transcript
             existingTextForPayload = pickedText
+        } else if settingsStore.enableFastMode {
+            // ── 快速模式：不判斷意圖，直接當口述整理，單次 LLM 呼叫 ──
+            log.info("快速模式，跳過意圖判斷", category: "LLM")
+            systemPrompt = SystemPrompts.forStyle(style)
+            contentForLLM = transcript
+            existingTextForPayload = nil
         } else {
             // ── 無選取文字：Stage 1 意圖分類（帶 timeout）→ Stage 2 執行 ──
             let intentResult = try await classifyIntentWithTimeout(
@@ -202,6 +215,9 @@ final class TextRefiner {
         )
 
         // ── 串流 LLM 呼叫 ──
+        let filterReasoning = ReasoningFilter.shouldFilter(
+            inputs: [transcript, nonEmptySelectedText, request.modeInstructions]
+        )
         var accumulated = ""
         let stream = await llmClient.sendStreaming(
             systemPrompt: finalSystemPrompt,
@@ -218,7 +234,7 @@ final class TextRefiner {
             switch event {
             case .text(let chunk):
                 accumulated += chunk
-                onPartial(accumulated)
+                onPartial(filterReasoning ? ReasoningFilter.strip(accumulated) : accumulated)
             case .usage(let usage):
                 onUsage(usage)
             }
@@ -226,7 +242,9 @@ final class TextRefiner {
         // 取消時串流可能只是提早結束：丟 CancellationError，別被當成「AI 沒有回應」
         try Task.checkCancellation()
 
-        guard !accumulated.isEmpty else {
+        if filterReasoning { accumulated = ReasoningFilter.strip(accumulated) }
+
+        guard !accumulated.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             log.error("LLM 回傳空結果", category: "LLM")
             throw RefinerError.emptyResponse
         }
@@ -241,7 +259,8 @@ final class TextRefiner {
 
     private struct IntentTimeout: Error {}
 
-    /// Stage 1 意圖分類，帶 8 秒 timeout。逾時或失敗時 fallback 為 dictation；
+    /// Stage 1 意圖分類，帶 8 秒 timeout。逾時或暫時性失敗時 fallback 為 dictation（不重試，重試留給 Stage 2）；
+    /// key 無效、連不上等重送也沒用的錯誤直接往外丟，不讓使用者等第二次失敗；
     /// 外部取消（使用者按取消）則 rethrow CancellationError，不繼續 Stage 2。
     private func classifyIntentWithTimeout(
         transcript: String, skills: [String: String],
@@ -270,7 +289,8 @@ final class TextRefiner {
                         payload: classificationPayload,
                         model: model,
                         temperature: 0.1,
-                        provider: provider
+                        provider: provider,
+                        retries: 0
                     )
                 }
                 group.addTask {
@@ -301,6 +321,9 @@ final class TextRefiner {
             // 只有外部取消才 rethrow；逾時造成的子任務取消已轉成 IntentTimeout
             if Task.isCancelled {
                 throw CancellationError()
+            }
+            if let clientError = error as? OpenRouterClient.ClientError, clientError.isPermanent {
+                throw clientError
             }
             if error is IntentTimeout {
                 log.error("Stage 1 逾時 (8s)，fallback dictation", category: "LLM")
@@ -353,6 +376,8 @@ final class TextRefiner {
             }
         } catch {
             if error is CancellationError || Task.isCancelled { throw CancellationError() }
+            // 服務商 / 連線問題不是「動作解析失敗」：往外丟，讓 pipeline 保留原文並提供重試
+            if error is OpenRouterClient.ClientError { throw error }
             let msg = L10n.Errors.actionExecutionFailed(error.localizedDescription)
             log.error(msg, category: "Action")
             throw RefinerError.actionFailed(msg)
@@ -446,7 +471,7 @@ final class TextRefiner {
     }
 
     private static func stripCodeFence(_ raw: String) -> String {
-        raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        ReasoningFilter.strip(raw).trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: "```json", with: "")
             .replacingOccurrences(of: "```", with: "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -468,6 +493,17 @@ final class TextRefiner {
         return replacement
     }
 
+    /// 連線失敗的原因不同，使用者要做的事也不同（檢查網路 / 開啟本地服務 / 檢查網址）
+    private static func networkErrorMessage(_ error: Error) -> String {
+        switch (error as? URLError)?.code {
+        case .notConnectedToInternet, .dataNotAllowed: return L10n.Errors.offline
+        case .timedOut: return L10n.Errors.llmTimedOut
+        case .cannotConnectToHost: return L10n.Errors.cannotConnect
+        case .cannotFindHost, .dnsLookupFailed: return L10n.Errors.hostNotFound
+        default: return L10n.Errors.networkError
+        }
+    }
+
     /// 把 LLM client 錯誤轉成使用者看得懂的訊息
     static func friendlyErrorMessage(_ error: Error) -> String {
         if let clientError = error as? OpenRouterClient.ClientError {
@@ -478,14 +514,15 @@ final class TextRefiner {
                 switch code {
                 case 401: return L10n.Errors.invalidAPIKey
                 case 402: return L10n.Errors.insufficientBalance
+                case 404: return L10n.Errors.modelOrEndpointNotFound
                 case 429: return L10n.Errors.rateLimited
                 case 500...599: return L10n.Errors.serverUnavailable
                 default: return L10n.Errors.apiError(code)
                 }
             case .decodingError:
                 return L10n.Errors.decodingError
-            case .networkError:
-                return L10n.Errors.networkError
+            case .networkError(let underlying):
+                return networkErrorMessage(underlying)
             case .retriesExhausted(let code, let attempts):
                 return L10n.Errors.retriesExhausted(attempts, code)
             case .httpError(let code, let body):
@@ -493,6 +530,7 @@ final class TextRefiner {
                 switch code {
                 case 401: base = L10n.Errors.invalidAPIKey
                 case 402: base = L10n.Errors.insufficientBalance
+                case 404: base = L10n.Errors.modelOrEndpointNotFound
                 case 429: base = L10n.Errors.rateLimited
                 case 500...599: base = L10n.Errors.serverUnavailable
                 default: base = L10n.Errors.apiError(code)

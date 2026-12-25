@@ -59,6 +59,9 @@ struct SettingsRootView: View {
 
     private var aiSection: some View {
         Section {
+            Toggle(L10n.API.rawOnly, isOn: $settingsStore.enableRawTextOnly)
+            Toggle(L10n.API.fastMode, isOn: $settingsStore.enableFastMode)
+                .disabled(settingsStore.enableRawTextOnly)
             NavigationLink {
                 ProviderSettingsView()
             } label: {
@@ -80,7 +83,7 @@ struct SettingsRootView: View {
         } header: {
             Text("AI 潤飾")
         } footer: {
-            Text("Saybit 用你自己的 API Key 呼叫 AI 去除贅字、補標點。處理風格與語氣決定潤飾後的樣子，輸出語言可以和你說的語言不同（等於順便翻譯）。")
+            Text("Saybit 用你自己的 API Key 呼叫 AI 去除贅字、補標點。處理風格與語氣決定潤飾後的樣子，輸出語言可以和你說的語言不同（等於順便翻譯）。\n\n\(L10n.API.rawOnly)：\(L10n.API.rawOnlyDesc)\n\n\(L10n.API.fastMode)：\(L10n.API.fastModeDesc)")
         }
     }
 

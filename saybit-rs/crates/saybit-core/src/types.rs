@@ -172,6 +172,10 @@ pub struct Settings {
     pub tone_style: ToneStyle,
     pub enable_context_awareness: bool,
     pub context_rules: Vec<ContextRule>,
+    /// 僅原文：辨識完直接輸出，完全不呼叫 LLM，也不需要 API Key 或端點
+    pub raw_text_only: bool,
+    /// 快速模式：跳過 Stage 1 意圖判斷，一般口述只呼叫一次 LLM
+    pub enable_fast_mode: bool,
     pub enable_whisper_mode: bool, // 嘈雜環境模式
     pub use_custom_llm_params: bool,
     pub llm_temperature: f32,
@@ -236,6 +240,8 @@ impl Default for Settings {
             tone_style: ToneStyle::Auto,
             enable_context_awareness: true,
             context_rules: Vec::new(),
+            raw_text_only: false,
+            enable_fast_mode: false,
             enable_whisper_mode: false,
             use_custom_llm_params: false,
             llm_temperature: 0.3,

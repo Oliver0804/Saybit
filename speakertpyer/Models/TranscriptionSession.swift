@@ -61,6 +61,8 @@ class TranscriptionSession {
     var previewReason: PreviewReason?
     /// 預覽逾時自動處理的時間點（文字＝自動輸入、行事曆/提醒＝自動取消）；nil 代表會一直等使用者
     var previewDeadline: Date?
+    /// AI 處理失敗、`processedText` 改放原始辨識文字時的原因；nil 代表是 AI 處理後的結果
+    var rawFallbackReason: String?
     var modelName: String = ""
     /// 這次錄音使用的語音模式名稱（膠囊上顯示）；一般錄音為 nil
     var modeName: String?
@@ -88,6 +90,7 @@ class TranscriptionSession {
         errorRecovery = nil
         previewReason = nil
         previewDeadline = nil
+        rawFallbackReason = nil
         modelName = ""
         promptTokens = 0
         completionTokens = 0

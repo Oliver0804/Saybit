@@ -82,7 +82,7 @@ pub fn custom(id: &str, name: &str, base_url: &str) -> LlmProvider {
         key_placeholder: "...".into(),
         model_hint: String::new(),
         is_built_in: false,
-        requires_api_key: true,
+        requires_api_key: false, // 自架服務常常不需要 key：選填，有填就送
     }
 }
 
@@ -124,6 +124,25 @@ pub fn normalize_local_base_url(raw: &str) -> String {
     } else {
         format!("{s}/v1/chat/completions")
     }
+}
+
+/// 把使用者貼上的 Base URL 補成 chat/completions 端點（各家文件多半只寫到 `/v1`，直接用會 404）。
+/// 已是完整端點則原樣保留，含 `?api-version=` 之類的 query。
+pub fn normalize_chat_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let Ok(mut url) = url::Url::parse(trimmed) else { return trimmed.to_string() };
+    if url.host_str().is_none() {
+        return trimmed.to_string();
+    }
+    let path = url.path().trim_end_matches('/');
+    let path = path.strip_suffix("/models").unwrap_or(path);
+    let full = if path.ends_with("/chat/completions") {
+        path.to_string()
+    } else {
+        format!("{}/chat/completions", if path.is_empty() { "/v1" } else { path })
+    };
+    url.set_path(&full);
+    url.to_string()
 }
 
 /// `scheme://host[:port]`（Ollama /api/tags、LM Studio /api/v1/models 用）
@@ -170,6 +189,21 @@ mod tests {
         assert_eq!(find(&s, "custom-1").unwrap().name, "Mine");
         s.selected_provider_id = "gone".into();
         assert_eq!(selected(&s).id, "openrouter");
+    }
+
+    #[test]
+    fn llm_normalize_custom_chat_url() {
+        for (raw, want) in [
+            ("https://api.example.com", "https://api.example.com/v1/chat/completions"),
+            (" https://api.example.com/v1/ ", "https://api.example.com/v1/chat/completions"),
+            ("https://api.example.com/v1/models", "https://api.example.com/v1/chat/completions"),
+            ("https://g.example.com/v1beta/openai", "https://g.example.com/v1beta/openai/chat/completions"),
+            ("http://192.168.0.10:8000/v1/chat/completions", "http://192.168.0.10:8000/v1/chat/completions"),
+            ("https://x.example.com/d/chat/completions?api-version=1", "https://x.example.com/d/chat/completions?api-version=1"),
+            ("not a url", "not a url"),
+        ] {
+            assert_eq!(normalize_chat_url(raw), want);
+        }
     }
 
     #[test]
