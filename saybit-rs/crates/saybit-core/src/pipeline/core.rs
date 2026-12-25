@@ -119,6 +119,8 @@ pub(crate) struct Core {
     job: u64,
     session: Arc<Mutex<Option<Box<dyn SttSession>>>>,
     active_mode: Option<VoiceMode>,
+    /// 引導試錄：不擷取上下文、不注入、不進歷史
+    trial: bool,
     /// 錄音開始時的前景 App；注入與 Smart Send 前比對
     target: AppContext,
     recording_ended_at: Option<Instant>,
@@ -220,6 +222,7 @@ impl Core {
             job: 0,
             session: Arc::new(Mutex::new(None)),
             active_mode: None,
+            trial: false,
             target: AppContext::default(),
             recording_ended_at: None,
             silence: None,
@@ -248,13 +251,27 @@ impl Core {
     /// 回 false 表示要結束執行緒
     pub(crate) fn handle_command(&mut self, cmd: PipelineCommand, now: Instant) -> bool {
         match cmd {
-            PipelineCommand::StartRecording { mode, expected_target } => self.start_recording(mode, expected_target, false, now),
+            PipelineCommand::StartRecording { mode, expected_target } => self.start_recording(mode, expected_target, false, false, now),
             PipelineCommand::StopRecording => self.stop_and_process(now),
             PipelineCommand::ToggleRecording { mode } => {
                 if self.snap.state == PipelineState::Recording {
                     self.stop_and_process(now);
                 } else {
-                    self.start_recording(mode, None, true, now);
+                    self.start_recording(mode, None, true, false, now);
+                }
+            }
+            PipelineCommand::ToggleTrial => {
+                if self.snap.state == PipelineState::Recording {
+                    self.stop_and_process(now);
+                } else {
+                    self.start_recording(None, None, true, true, now);
+                }
+            }
+            PipelineCommand::EndTrial => {
+                if self.trial {
+                    self.cancel_recording(now);
+                    self.snap.trial = None;
+                    self.dirty = true;
                 }
             }
             PipelineCommand::CancelRecording => self.cancel_recording(now),
@@ -354,7 +371,7 @@ impl Core {
                 let in_grace = self.listen_grace_until.is_some_and(|g| now < g);
                 if !in_grace && level >= SPEECH_THRESHOLD {
                     log(LogLevel::Info, "Pipeline", "聆聽模式偵測到語音，自動開始錄音");
-                    self.start_recording(None, None, true, now);
+                    self.start_recording(None, None, true, false, now);
                 }
             }
             PipelineState::Recording => {
@@ -594,7 +611,14 @@ impl Core {
 
     // ───────────────────────── 錄音 ─────────────────────────
 
-    fn start_recording(&mut self, mode: Option<VoiceMode>, expected_target: Option<AppContext>, auto_stop: bool, now: Instant) {
+    fn start_recording(
+        &mut self,
+        mode: Option<VoiceMode>,
+        expected_target: Option<AppContext>,
+        auto_stop: bool,
+        trial: bool,
+        now: Instant,
+    ) {
         // 錄音中 / 處理中不能開新 session：舊結果會覆寫並注入到新 session，舊 STT 也會變孤兒
         if matches!(self.snap.state, PipelineState::Recording | PipelineState::Processing) {
             log(LogLevel::Info, "Pipeline", format!("忽略開始錄音：目前狀態為 {:?}", self.snap.state));
@@ -609,6 +633,8 @@ impl Core {
         self.clear_timers();
         self.preview_after_fg_change = false;
         self.active_mode = mode;
+        self.trial = trial;
+        self.snap.trial = None;
         self.snap.mode_name = self.active_mode.as_ref().map(|m| m.name.clone());
         self.snap.pending_action = None;
         if let Some(m) = &self.active_mode {
@@ -616,8 +642,9 @@ impl Core {
         }
 
         // 前置檢查（失敗時從 .error 回 idle 會停止聆聽模式，避免無限循環）
+        // 試錄沒有 Key 也能跑，只顯示辨識結果
         let provider = crate::llm::providers::selected(&self.settings);
-        if provider.requires_api_key && self.shared.api_key(&provider.id).is_none_or(|k| k.trim().is_empty()) {
+        if !trial && provider.requires_api_key && self.shared.api_key(&provider.id).is_none_or(|k| k.trim().is_empty()) {
             self.error(format!("未設定 {} API Key，請在設定中輸入", provider.name), Duration::from_secs(3), now);
             return;
         }
@@ -640,7 +667,7 @@ impl Core {
         // 前景 App（注入 / Smart Send 前比對）與選取文字
         let target = expected_target.unwrap_or_else(|| self.local.foreground_app());
         let mut ctx = target.clone();
-        ctx.selected_text = if self.settings.enable_context_awareness {
+        ctx.selected_text = if self.settings.enable_context_awareness && !trial {
             self.local.selected_text(&target).filter(|s| !s.is_empty())
         } else {
             None
@@ -791,13 +818,21 @@ impl Core {
             return;
         }
         self.empty_streak = 0;
+        if self.trial {
+            let provider = crate::llm::providers::selected(&self.settings);
+            if provider.requires_api_key && self.shared.api_key(&provider.id).is_none_or(|k| k.trim().is_empty()) {
+                self.finish_trial(None, Some(TrialAiError::NoApiKey), now);
+                return;
+            }
+        }
         self.start_refine();
     }
 
-    /// 空轉錄：一般情況回 idle；聆聽模式下連續多次（噪音觸發）就停止聆聽並提示
+    /// 空轉錄：一般情況提示沒聽到聲音；聆聽模式下連續多次（噪音觸發）就停止聆聽並提示
     fn handle_empty_transcript(&mut self, now: Instant) {
         if !self.listening_enabled {
-            self.return_to_idle(now);
+            // 不能默默消失：使用者講完卻什麼都沒發生，會以為 App 壞了
+            self.error("沒有聽到聲音，請再說一次".into(), Duration::from_millis(2500), now);
             return;
         }
         self.empty_streak += 1;
@@ -841,7 +876,34 @@ impl Core {
         });
     }
 
+    fn finish_trial(&mut self, refined: Option<String>, ai_error: Option<TrialAiError>, now: Instant) {
+        log(LogLevel::Info, "Pipeline", format!("試錄完成（AI：{}）", if refined.is_some() { "有" } else { "無" }));
+        let transcript = self.snap.raw_transcript.clone();
+        self.snap.processed_text = refined.clone().unwrap_or_else(|| transcript.clone());
+        self.snap.trial = Some(TrialResult { transcript, refined, ai_error });
+        self.set_state(PipelineState::Done);
+        self.auto_reset(Duration::from_secs(2), now);
+    }
+
     fn on_refine_done(&mut self, result: anyhow::Result<RefineResult>, now: Instant) {
+        if self.trial {
+            match result {
+                // 行事曆 / 提醒等動作在試錄中不執行，只顯示辨識結果
+                Ok(r) => {
+                    let refined = match r.outcome {
+                        RefineOutcome::Text(text) => Some(text),
+                        _ => None,
+                    };
+                    self.finish_trial(refined, None, now);
+                }
+                Err(e) if crate::llm::client::is_cancelled(&e) => {}
+                Err(e) => {
+                    let msg = crate::llm::refiner::friendly_error(&e);
+                    self.finish_trial(None, Some(TrialAiError::Failed(msg)), now);
+                }
+            }
+            return;
+        }
         match result {
             Ok(r) => {
                 self.snap.usage = r.usage.clone();
@@ -860,7 +922,11 @@ impl Core {
                         } else if self.settings.enable_preview_before_inject {
                             log(LogLevel::Info, "Pipeline", "進入預覽模式，等待使用者確認");
                             self.set_state(PipelineState::Previewing);
-                            self.preview_deadline = Some((self.preview_at(now), PreviewTimeout::Confirm));
+                            // 設定為逾時不貼上：一直等使用者確認或取消，內容不會不見
+                            self.preview_deadline = self
+                                .settings
+                                .preview_timeout_auto_insert
+                                .then(|| (self.preview_at(now), PreviewTimeout::Confirm));
                         } else {
                             self.perform_inject(true, now);
                         }

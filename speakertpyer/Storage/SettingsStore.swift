@@ -158,6 +158,11 @@ class SettingsStore: ObservableObject {
         didSet { UserDefaults.standard.set(hotkeyTriggerMode.rawValue, forKey: "hotkeyTriggerMode") }
     }
 
+    /// 錄音或處理中按 Esc 取消
+    @Published var enableEscCancel: Bool {
+        didSet { UserDefaults.standard.set(enableEscCancel, forKey: "enableEscCancel") }
+    }
+
     // MARK: - Audio Input
 
     @Published var selectedInputDeviceUID: String {
@@ -261,6 +266,11 @@ class SettingsStore: ObservableObject {
         didSet { UserDefaults.standard.set(previewTimeout, forKey: "previewTimeout") }
     }
 
+    /// 預覽逾時自動貼上；關閉後預覽會一直等到使用者確認或取消
+    @Published var previewTimeoutAutoInsert: Bool {
+        didSet { UserDefaults.standard.set(previewTimeoutAutoInsert, forKey: "previewTimeoutAutoInsert") }
+    }
+
     // MARK: - Smart Send
 
     @Published var enableSmartSend: Bool {
@@ -275,6 +285,17 @@ class SettingsStore: ObservableObject {
 
     @Published var capsuleScale: Double {
         didSet { UserDefaults.standard.set(capsuleScale, forKey: "capsuleScale") }
+    }
+
+    // MARK: - Capsule Behavior
+
+    @Published var capsuleTapAction: CapsuleTapAction {
+        didSet { UserDefaults.standard.set(capsuleTapAction.rawValue, forKey: "capsuleTapAction") }
+    }
+
+    /// 閒置時隱藏膠囊，錄音、處理或出錯時才出現
+    @Published var hideCapsuleWhenIdle: Bool {
+        didSet { UserDefaults.standard.set(hideCapsuleWhenIdle, forKey: "hideCapsuleWhenIdle") }
     }
 
     // MARK: - Microphone Sensitivity
@@ -420,6 +441,7 @@ class SettingsStore: ObservableObject {
         self.hotkeyKeyCode = defaults.object(forKey: "hotkeyKeyCode") as? Int ?? 49 // Space
         self.hotkeyModifiers = defaults.object(forKey: "hotkeyModifiers") as? Int ?? 0x80000 // Option
         self.hotkeyTriggerMode = HotkeyTriggerMode(rawValue: defaults.string(forKey: "hotkeyTriggerMode") ?? "") ?? .toggle
+        self.enableEscCancel = defaults.object(forKey: "enableEscCancel") as? Bool ?? true
         self.selectedInputDeviceUID = defaults.string(forKey: "selectedInputDeviceUID") ?? ""
         self.selectedMode = ProcessingMode(rawValue: defaults.string(forKey: "selectedMode") ?? "") ?? .dictation
         self.enableContextAwareness = defaults.object(forKey: "enableContextAwareness") as? Bool ?? true
@@ -440,9 +462,12 @@ class SettingsStore: ObservableObject {
         self.injectionMode = InjectionMode(rawValue: defaults.string(forKey: "injectionMode") ?? "") ?? .paste
         self.enablePreviewBeforeInject = defaults.object(forKey: "enablePreviewBeforeInject") as? Bool ?? false
         self.previewTimeout = defaults.object(forKey: "previewTimeout") as? Double ?? 3.0
+        self.previewTimeoutAutoInsert = defaults.object(forKey: "previewTimeoutAutoInsert") as? Bool ?? true
         self.enableSmartSend = defaults.object(forKey: "enableSmartSend") as? Bool ?? false
         self.smartSendDelay = defaults.object(forKey: "smartSendDelay") as? Double ?? 3.0
         self.capsuleScale = defaults.object(forKey: "capsuleScale") as? Double ?? 1.0
+        self.capsuleTapAction = CapsuleTapAction(rawValue: defaults.string(forKey: "capsuleTapAction") ?? "") ?? .record
+        self.hideCapsuleWhenIdle = defaults.bool(forKey: "hideCapsuleWhenIdle")
         self.micSensitivity = defaults.object(forKey: "micSensitivity") as? Double ?? 2.0
         #if os(macOS)
         self.launchAtLogin = SMAppService.mainApp.status == .enabled

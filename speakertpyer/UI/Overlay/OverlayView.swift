@@ -5,8 +5,66 @@
 //  Created by 顏國明 on 2026/1/27.
 //
 
+import AppKit
 import Combine
 import SwiftUI
+
+// MARK: - Layout Helpers
+
+/// 依內容自然寬度排版，超過 `maxWidth` 才換行。
+/// 膠囊外層用 `.fixedSize()` 量理想大小，而 Text 的理想大小永遠是「一整行」，
+/// 所以長文字要自己給寬度上限，否則會撐出 panel、頭尾被裁掉。
+struct MaxWidthLayout: Layout {
+    let maxWidth: CGFloat
+
+    private func proposal(for subview: LayoutSubview) -> ProposedViewSize {
+        subview.sizeThatFits(.unspecified).width <= maxWidth
+            ? .unspecified
+            : ProposedViewSize(width: maxWidth, height: nil)
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let subview = subviews.first else { return .zero }
+        return subview.sizeThatFits(self.proposal(for: subview))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard let subview = subviews.first else { return }
+        subview.place(at: bounds.origin, proposal: self.proposal(for: subview))
+    }
+}
+
+/// 讓 `scaleEffect` 後的大小反映到排版上（scaleEffect 本身只影響繪製，不影響版面）
+struct ScaledLayout: Layout {
+    let scale: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let size = subviews.first?.sizeThatFits(.unspecified) else { return .zero }
+        return CGSize(width: size.width * scale, height: size.height * scale)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews.first?.place(at: CGPoint(x: bounds.midX, y: bounds.midY), anchor: .center, proposal: .unspecified)
+    }
+}
+
+// MARK: - Accessibility
+
+extension TranscriptionSession.State {
+    /// VoiceOver 用的狀態說明（不含聽寫內容）
+    var accessibilityDescription: String {
+        switch self {
+        case .idle: return L10n.Overlay.a11yIdle
+        case .listening: return L10n.Overlay.listening
+        case .recording: return L10n.Overlay.a11yRecording
+        case .processing: return L10n.Overlay.processing
+        case .done: return L10n.Common.done
+        case .previewing: return L10n.Overlay.a11yPreview
+        case .confirming(let remaining): return L10n.Overlay.a11yConfirming(remaining)
+        case .error(let msg): return L10n.Overlay.a11yError(msg)
+        }
+    }
+}
 
 // MARK: - Waveform View
 
@@ -25,6 +83,7 @@ struct WaveformView: View {
                     .frame(width: 2, height: max(2, levels[i] * 20))
             }
         }
+        .accessibilityHidden(true)
         .onChange(of: session.audioLevel) { _, newLevel in
             withAnimation(.linear(duration: 0.08)) {
                 levels.removeFirst()
@@ -75,6 +134,18 @@ struct CapsuleBarView: View {
     var onRegenerate: (() -> Void)?
     var onCancelPreview: (() -> Void)?
     var onRetry: (() -> Void)?
+    var onCancelProcessing: (() -> Void)?
+    var onRecover: ((ErrorRecovery) -> Void)?
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    /// 膠囊內文字的寬度上限；放大 2 倍後仍要塞得進 900 pt 寬的 panel
+    private static let maxTextWidth: CGFloat = 360
+
+    /// 預覽是要給人確認內容的，盡量多顯示幾行；膠囊放大時 panel 高度有限，行數跟著減少
+    static func previewLineLimit(scale: CGFloat) -> Int {
+        max(3, min(8, Int((200 / scale - 78) / 15)))
+    }
 
     @State private var capsuleWidth: CGFloat = 120
     @State private var capsuleHeight: CGFloat = 36
@@ -91,8 +162,7 @@ struct CapsuleBarView: View {
     var body: some View {
         Group {
             if isPreviewing {
-                previewLayout
-                    .scaleEffect(scale)
+                ScaledLayout(scale: scale) { previewLayout.scaleEffect(scale) }
                     .frame(minWidth: capsuleWidth * scale, minHeight: capsuleHeight * scale)
                     .fixedSize()
                     .background(
@@ -113,8 +183,7 @@ struct CapsuleBarView: View {
                     )
                     .shadow(color: .blue.opacity(0.3), radius: 14, y: 3)
             } else {
-                defaultLayout
-                    .scaleEffect(scale)
+                ScaledLayout(scale: scale) { defaultLayout.scaleEffect(scale) }
                     .frame(minWidth: capsuleWidth * scale, minHeight: capsuleHeight * scale)
                     .fixedSize()
                     .background(
@@ -145,6 +214,7 @@ struct CapsuleBarView: View {
                 updateDimensions(for: newState)
             }
             handleAnimations(from: oldState, to: newState)
+            announce(from: oldState, to: newState)
         }
     }
 
@@ -155,6 +225,7 @@ struct CapsuleBarView: View {
     private var defaultLayout: some View {
         HStack(spacing: 8) {
             stateIcon
+                .accessibilityLabel(session.state.accessibilityDescription)
             stateContent
         }
         .padding(.horizontal, 14)
@@ -163,15 +234,27 @@ struct CapsuleBarView: View {
 
     private var previewLayout: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
+            if let reason = session.previewReason {
+                Label(
+                    reason == .terminal ? L10n.Overlay.previewTerminal : L10n.Overlay.previewTargetChanged,
+                    systemImage: "exclamationmark.circle"
+                )
+                .font(.system(size: 11, design: .rounded))
+                .foregroundStyle(.orange)
+            }
+
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Image(systemName: "eye.fill")
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(.blue)
-                Text(session.processedText.isEmpty ? session.rawTranscript : session.processedText)
-                    .font(.system(size: 12, design: .rounded))
-                    .foregroundStyle(.white)
-                    .lineLimit(3)
-                    .truncationMode(.tail)
+                    .accessibilityHidden(true)
+                MaxWidthLayout(maxWidth: Self.maxTextWidth) {
+                    Text(session.processedText.isEmpty ? session.rawTranscript : session.processedText)
+                        .font(.system(size: 12, design: .rounded))
+                        .foregroundStyle(.white)
+                        .lineLimit(Self.previewLineLimit(scale: scale))
+                        .truncationMode(.tail)
+                }
             }
 
             Divider().opacity(0.2)
@@ -181,8 +264,10 @@ struct CapsuleBarView: View {
                 Button {
                     onConfirmInject?()
                 } label: {
-                    Label(L10n.Overlay.inject, systemImage: "checkmark.circle.fill")
-                        .font(.system(size: 11, weight: .semibold))
+                    previewCountdown(isActive: session.pendingAction == nil) { seconds in
+                        Label(seconds.map(L10n.Overlay.injectIn) ?? L10n.Overlay.inject, systemImage: "checkmark.circle.fill")
+                    }
+                    .font(.system(size: 11, weight: .semibold))
                 }
                 .buttonStyle(.bordered)
                 .tint(.green)
@@ -201,8 +286,10 @@ struct CapsuleBarView: View {
                 Button {
                     onCancelPreview?()
                 } label: {
-                    Label(L10n.Common.cancel, systemImage: "xmark.circle")
-                        .font(.system(size: 11, weight: .medium))
+                    previewCountdown(isActive: session.pendingAction != nil) { seconds in
+                        Label(seconds.map(L10n.Overlay.cancelIn) ?? L10n.Common.cancel, systemImage: "xmark.circle")
+                    }
+                    .font(.system(size: 11, weight: .medium))
                 }
                 .buttonStyle(.bordered)
                 .tint(.gray)
@@ -210,8 +297,24 @@ struct CapsuleBarView: View {
                 Spacer()
             }
         }
+        .frame(minWidth: 308, alignment: .leading) // 加上左右 padding 剛好是 340，短文字仍靠左
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
+    }
+
+    /// 逾時會自動輸入／取消時，把剩餘秒數放在對應的按鈕上，避免讀到一半突然被貼上
+    @ViewBuilder
+    private func previewCountdown<Content: View>(
+        isActive: Bool, @ViewBuilder content: @escaping (Int?) -> Content
+    ) -> some View {
+        if isActive, let deadline = session.previewDeadline {
+            TimelineView(.periodic(from: .now, by: 0.5)) { context in
+                content(max(0, Int(deadline.timeIntervalSince(context.date).rounded(.up))))
+                    .monospacedDigit()
+            }
+        } else {
+            content(nil)
+        }
     }
 
     // MARK: - State Icon
@@ -302,6 +405,17 @@ struct CapsuleBarView: View {
                     .font(.system(size: 12, design: .rounded))
                     .foregroundStyle(.white.opacity(0.7))
                 TypingDotsView()
+                    .accessibilityHidden(true)
+                Button {
+                    onCancelProcessing?()
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 13))
+                        .foregroundStyle(.white.opacity(0.6))
+                }
+                .buttonStyle(.plain)
+                .help(L10n.Menu.cancelProcessing)
+                .accessibilityLabel(L10n.Menu.cancelProcessing)
             }
         case .done:
             if session.smartSendCancelled {
@@ -310,11 +424,13 @@ struct CapsuleBarView: View {
                     .foregroundStyle(.orange)
             } else {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(session.processedText.isEmpty ? session.rawTranscript : session.processedText)
-                        .font(.system(size: 12, design: .rounded))
-                        .foregroundStyle(.white)
-                        .lineLimit(2)
-                        .truncationMode(.tail)
+                    MaxWidthLayout(maxWidth: Self.maxTextWidth) {
+                        Text(session.processedText.isEmpty ? session.rawTranscript : session.processedText)
+                            .font(.system(size: 12, design: .rounded))
+                            .foregroundStyle(.white)
+                            .lineLimit(2)
+                            .truncationMode(.tail)
+                    }
                     if session.totalTokens > 0 {
                         let cost = ModelPricingTable.cost(
                             model: session.modelName,
@@ -332,19 +448,33 @@ struct CapsuleBarView: View {
         case .previewing:
             EmptyView()
         case .confirming:
-            Text(session.processedText.isEmpty ? session.rawTranscript : session.processedText)
-                .font(.system(size: 12, design: .rounded))
-                .foregroundStyle(.white.opacity(breatheOpacity * 0.7 + 0.3))
-                .lineLimit(2)
-                .truncationMode(.tail)
+            MaxWidthLayout(maxWidth: Self.maxTextWidth) {
+                Text(session.processedText.isEmpty ? session.rawTranscript : session.processedText)
+                    .font(.system(size: 12, design: .rounded))
+                    .foregroundStyle(.white.opacity(breatheOpacity * 0.7 + 0.3))
+                    .lineLimit(2)
+                    .truncationMode(.tail)
+            }
         case .error(let msg):
             HStack(spacing: 6) {
-                Text(msg)
-                    .font(.system(size: 11, design: .rounded))
-                    .foregroundStyle(.red.opacity(0.9))
-                    .lineLimit(2)
-                    .frame(maxWidth: 360, alignment: .leading)
-                    .fixedSize(horizontal: false, vertical: true)
+                MaxWidthLayout(maxWidth: Self.maxTextWidth - 60) {
+                    Text(msg)
+                        .font(.system(size: 11, design: .rounded))
+                        .foregroundStyle(Color(red: 1, green: 0.55, blue: 0.52))
+                        .lineLimit(3)
+                }
+                .accessibilityHidden(true) // 圖示的標籤已包含錯誤內容
+                if let recovery = session.errorRecovery {
+                    Button {
+                        onRecover?(recovery)
+                    } label: {
+                        Label(L10n.Common.openSettings, systemImage: "gearshape")
+                            .font(.system(size: 10, weight: .medium))
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(.orange)
+                    .controlSize(.mini)
+                }
                 if session.lastErrorContext != nil {
                     Button {
                         onRetry?()
@@ -454,22 +584,16 @@ struct CapsuleBarView: View {
                 capsuleWidth = 160
                 capsuleHeight = 36
             } else {
-                let text = session.processedText.isEmpty ? session.rawTranscript : session.processedText
-                let charWidth: CGFloat = text.unicodeScalars.allSatisfy({ $0.isASCII }) ? 7 : 13
-                let estimatedWidth = min(400, max(160, CGFloat(text.count) * charWidth + 60))
-                capsuleWidth = estimatedWidth
-                let hasTokens = session.totalTokens > 0
-                capsuleHeight = text.count > 25 ? (hasTokens ? 68 : 56) : (hasTokens ? 50 : 36)
+                // 內容自己決定大小（MaxWidthLayout 會換行），這裡只給短文字的下限
+                capsuleWidth = 160
+                capsuleHeight = 36
             }
         case .previewing:
             capsuleWidth = 340
             capsuleHeight = 80
         case .confirming:
-            let text = session.processedText.isEmpty ? session.rawTranscript : session.processedText
-            let charWidth: CGFloat = text.unicodeScalars.allSatisfy({ $0.isASCII }) ? 7 : 13
-            let estimatedWidth = min(400, max(180, CGFloat(text.count) * charWidth + 80))
-            capsuleWidth = estimatedWidth
-            capsuleHeight = text.count > 25 ? 56 : 36
+            capsuleWidth = 180
+            capsuleHeight = 36
         case .error:
             capsuleWidth = session.lastErrorContext != nil ? 320 : 260
             capsuleHeight = 36
@@ -479,6 +603,12 @@ struct CapsuleBarView: View {
     // MARK: - Animations
 
     private func handleAnimations(from oldState: TranscriptionSession.State, to newState: TranscriptionSession.State) {
+        // 系統開了「減少動態效果」就不做重複脈動，狀態改由顏色與圖示表達
+        if reduceMotion {
+            pulseScale = 1.0
+            breatheOpacity = 1.0
+            return
+        }
         switch newState {
         case .listening:
             withAnimation(.easeInOut(duration: 0.8).repeatForever(autoreverses: true)) {
@@ -509,13 +639,31 @@ struct CapsuleBarView: View {
         }
     }
 
-    // MARK: - Helpers
+    // MARK: - VoiceOver
 
-    private var formattedDuration: String {
-        let duration = session.duration
-        let seconds = Int(duration) % 60
-        let minutes = Int(duration) / 60
-        return String(format: "%d:%02d", minutes, seconds)
+    /// 膠囊不會取得焦點，VoiceOver 使用者只能靠主動播報知道狀態變化
+    private func announce(from oldState: TranscriptionSession.State, to newState: TranscriptionSession.State) {
+        guard NSWorkspace.shared.isVoiceOverEnabled else { return }
+        let message: String
+        switch newState {
+        case .idle, .listening, .recording:
+            // 錄音開始若播報，聲音會被麥克風收進去；開始錄音已有提示音
+            return
+        case .confirming:
+            if case .confirming = oldState { return }
+            message = newState.accessibilityDescription
+        case .done:
+            if case .confirming = oldState, !session.smartSendCancelled { return }
+            message = session.smartSendCancelled
+                ? L10n.Overlay.cancelled
+                : L10n.Overlay.a11yDone(session.processedText)
+        case .processing, .previewing, .error:
+            message = newState.accessibilityDescription
+        }
+        NSAccessibility.post(element: NSApp as Any, notification: .announcementRequested, userInfo: [
+            .announcement: message,
+            .priority: NSAccessibilityPriorityLevel.high.rawValue
+        ])
     }
 }
 

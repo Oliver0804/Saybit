@@ -13,7 +13,7 @@ use egui::{
     UiBuilder, Vec2, ViewportBuilder, ViewportCommand, ViewportId,
 };
 use parking_lot::Mutex;
-use saybit_core::{PendingAction, PipelineCommand, PipelineSnapshot, PipelineState};
+use saybit_core::{CapsuleTapAction, PendingAction, PipelineCommand, PipelineSnapshot, PipelineState};
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -22,7 +22,7 @@ pub const DRAG_THRESHOLD: f32 = 4.0;
 pub const WAVE_BARS: usize = 20;
 pub const TOAST_DURATION: Duration = Duration::from_secs(3);
 /// 選單開著時視窗至少這麼大（point，不跟 capsule_scale 縮放）
-const MENU_WINDOW: Vec2 = Vec2::new(240.0, 230.0);
+const MENU_WINDOW: Vec2 = Vec2::new(240.0, 270.0);
 
 pub fn overlay_id() -> ViewportId {
     ViewportId::from_hash_of("saybit-overlay")
@@ -133,7 +133,7 @@ pub fn displays() -> Vec<Rect> {
 #[derive(Debug, Clone)]
 pub enum OverlayAction {
     Pipeline(PipelineCommand),
-    /// 會注入文字的命令：macOS 先把焦點還給外部 App 再送
+    /// 需要正確前景 App 的命令（開始錄音、注入文字）：先把焦點還給外部 App 再送
     RefocusThen(PipelineCommand),
     ToggleSmartSend,
     ResetPosition,
@@ -141,6 +141,8 @@ pub enum OverlayAction {
     Quit,
     /// 拖曳結束後的新錨點（已 clamp）
     SavePosition(Pos2),
+    /// 游標移到膠囊上：趁點擊搶走焦點之前，記住目前的外部 App
+    RememberExternal,
     /// 引導未完成時點膠囊
     NotAllowed,
 }
@@ -152,6 +154,7 @@ pub struct OverlayShared {
     pub smart_send: bool,
     pub supports_actions: bool,
     pub recording_allowed: bool,
+    pub tap_action: CapsuleTapAction,
     pub toast: Option<(String, Instant)>,
     pub anchor: Pos2,
     pub displays: Vec<Rect>,
@@ -160,6 +163,7 @@ pub struct OverlayShared {
     capsule_rect: Rect,
     drag: DragGate,
     menu_open: bool,
+    hovered: bool,
 }
 
 pub type Shared = Arc<Mutex<OverlayShared>>;
@@ -173,6 +177,7 @@ impl OverlayShared {
             smart_send: false,
             supports_actions: false,
             recording_allowed: true,
+            tap_action: CapsuleTapAction::Record,
             toast: None,
             anchor,
             displays,
@@ -181,6 +186,7 @@ impl OverlayShared {
             capsule_rect: Rect::NOTHING,
             drag: DragGate::default(),
             menu_open: false,
+            hovered: false,
         }))
     }
 
@@ -282,6 +288,18 @@ fn draw(ui: &mut Ui, shared: &Shared) {
     let smart_send = sh.smart_send;
     let menu = bg_resp.context_menu(|ui| {
         ui.set_min_width(180.0);
+        let cancel = match snap.state {
+            PipelineState::Recording => Some("tray.cancelRecording"),
+            PipelineState::Processing => Some("tray.cancelProcessing"),
+            _ => None,
+        };
+        if let Some(key) = cancel {
+            if ui.button(t(key)).clicked() {
+                actions.push(OverlayAction::Pipeline(PipelineCommand::CancelRecording));
+                ui.close();
+            }
+            ui.separator();
+        }
         let mut l = listening;
         if ui.checkbox(&mut l, t("overlay.listeningMode")).clicked() {
             actions.push(OverlayAction::Pipeline(if listening {
@@ -382,6 +400,12 @@ fn handle_pointer(
             i.viewport().outer_rect,
         )
     });
+    if bg.hovered() != sh.hovered {
+        sh.hovered = bg.hovered();
+        if sh.hovered {
+            actions.push(OverlayAction::RememberExternal);
+        }
+    }
     if pressed && bg.hovered() {
         if let Some(p) = pos {
             sh.drag.press(p);
@@ -403,7 +427,7 @@ fn handle_pointer(
     if released {
         match sh.drag.release() {
             DragOutcome::Click => {
-                if let Some(a) = tap_action(&snap.state, sh.recording_allowed) {
+                if let Some(a) = tap_action(&snap.state, sh.tap_action, sh.recording_allowed) {
                     actions.push(a);
                 }
             }
@@ -418,15 +442,23 @@ fn handle_pointer(
 }
 
 /// 點膠囊（移植 handleCapsuleTap）
-pub fn tap_action(state: &PipelineState, recording_allowed: bool) -> Option<OverlayAction> {
+pub fn tap_action(state: &PipelineState, action: CapsuleTapAction, recording_allowed: bool) -> Option<OverlayAction> {
     match state {
         PipelineState::Idle | PipelineState::Confirming { .. } if !recording_allowed => Some(OverlayAction::NotAllowed),
-        PipelineState::Idle => Some(OverlayAction::Pipeline(PipelineCommand::StartListening)),
+        PipelineState::Idle if action == CapsuleTapAction::Listen => {
+            Some(OverlayAction::Pipeline(PipelineCommand::StartListening))
+        }
+        PipelineState::Idle => Some(OverlayAction::RefocusThen(PipelineCommand::ToggleRecording { mode: None })),
         PipelineState::Listening => Some(OverlayAction::Pipeline(PipelineCommand::CancelListening)),
         PipelineState::Recording => Some(OverlayAction::RefocusThen(PipelineCommand::StopRecording)),
         PipelineState::Confirming { .. } => Some(OverlayAction::Pipeline(PipelineCommand::ToggleRecording { mode: None })),
         _ => None,
     }
+}
+
+/// 「閒置時隱藏膠囊」：只有真正待命才藏
+pub fn hides_capsule(enabled: bool, state: &PipelineState) -> bool {
+    enabled && *state == PipelineState::Idle
 }
 
 fn min_size(snap: &PipelineSnapshot) -> (f32, f32) {
@@ -572,6 +604,10 @@ fn state_content(
                 vec2(20.0 * s, 12.0 * s),
                 egui::Label::new(egui::RichText::new(".".repeat(dots)).size(12.5 * s).strong().color(Color32::from_white_alpha(128))),
             );
+            let b = egui::Button::new(egui::RichText::new("✖").size(11.0 * s).color(dim)).frame(false);
+            if ui.add(b).on_hover_text(t("tray.cancelProcessing")).clicked() {
+                actions.push(OverlayAction::Pipeline(PipelineCommand::CancelRecording));
+            }
         }
         PipelineState::Done => {
             text(ui, "✔", 12.5 * s, theme::SUCCESS);
@@ -694,16 +730,36 @@ mod tests {
     }
 
     #[test]
+    fn capsule_hides_only_when_idle_and_enabled() {
+        assert!(hides_capsule(true, &PipelineState::Idle));
+        assert!(!hides_capsule(false, &PipelineState::Idle));
+        for s in [PipelineState::Listening, PipelineState::Recording, PipelineState::Previewing, PipelineState::Error("x".into())] {
+            assert!(!hides_capsule(true, &s));
+        }
+    }
+
+    #[test]
     fn tap_actions_follow_native() {
-        assert!(matches!(tap_action(&PipelineState::Idle, false), Some(OverlayAction::NotAllowed)));
+        use CapsuleTapAction::{Listen, Record};
         assert!(matches!(
-            tap_action(&PipelineState::Idle, true),
+            tap_action(&PipelineState::Idle, Record, true),
+            Some(OverlayAction::RefocusThen(PipelineCommand::ToggleRecording { mode: None }))
+        ));
+        assert!(matches!(
+            tap_action(&PipelineState::Idle, Listen, true),
             Some(OverlayAction::Pipeline(PipelineCommand::StartListening))
         ));
-        assert!(matches!(
-            tap_action(&PipelineState::Recording, false),
-            Some(OverlayAction::RefocusThen(PipelineCommand::StopRecording))
-        ));
-        assert!(tap_action(&PipelineState::Processing, true).is_none());
+        for action in [Record, Listen] {
+            assert!(matches!(tap_action(&PipelineState::Idle, action, false), Some(OverlayAction::NotAllowed)));
+            assert!(matches!(
+                tap_action(&PipelineState::Recording, action, false),
+                Some(OverlayAction::RefocusThen(PipelineCommand::StopRecording))
+            ));
+            assert!(matches!(
+                tap_action(&PipelineState::Listening, action, true),
+                Some(OverlayAction::Pipeline(PipelineCommand::CancelListening))
+            ));
+            assert!(tap_action(&PipelineState::Processing, action, true).is_none());
+        }
     }
 }

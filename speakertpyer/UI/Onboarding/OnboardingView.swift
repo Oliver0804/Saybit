@@ -4,7 +4,7 @@
 //
 //  Created by 顏國明 on 2026/1/27.
 //
-//  第一次啟動的引導：語言 → 權限 → 選 AI 方式 → API Key（只有雲端才有）→ 完成。
+//  第一次啟動的引導：語言 → 權限 → 選 AI 方式 → API Key（只有雲端才有）→ 試錄（可略過）→ 完成。
 //  API Key 這一步要讓完全沒碰過 API 的人也能做完：說明 Key 是什麼、三步驟怎麼拿、
 //  要不要儲值、貼上後立刻測試並把錯誤翻成可行動的提示。
 //
@@ -15,8 +15,10 @@ import SwiftUI
 
 struct OnboardingView: View {
     @ObservedObject var settingsStore: SettingsStore
+    /// 試錄用
+    var pipeline: VoicePipeline?
     @State private var currentStep = 0
-    @State private var micGranted = false
+    @State private var micGranted = AVAudioApplication.shared.recordPermission == .granted
     @State private var speechGranted = false
     @State private var accessibilityGranted = false
 
@@ -37,8 +39,8 @@ struct OnboardingView: View {
     var onComplete: () -> Void
     var onStartTutorial: (() -> Void)?
 
-    private enum Step: Int { case language, permissions, aiChoice, apiKey, done }
-    private let totalSteps = 5
+    private enum Step: Int { case language, permissions, aiChoice, apiKey, tryIt, done }
+    private let totalSteps = 6
 
     var body: some View {
         VStack(spacing: 0) {
@@ -65,6 +67,7 @@ struct OnboardingView: View {
                 case .permissions: permissionsStep
                 case .aiChoice: aiChoiceStep
                 case .apiKey: apiKeyStep
+                case .tryIt: tryItStep
                 case .done: doneStep
                 }
             }
@@ -84,7 +87,7 @@ struct OnboardingView: View {
                 Spacer()
 
                 if currentStep < totalSteps - 1 {
-                    Button(L10n.Common.next) {
+                    Button(isTrialSkippable ? L10n.Onboarding.trialSkip : L10n.Common.next) {
                         withAnimation { currentStep = nextStep() }
                     }
                     .buttonStyle(.borderedProminent)
@@ -119,7 +122,15 @@ struct OnboardingView: View {
             checkPermissions()
             aiChoice = initialChoice()
         }
+        .onChange(of: micGranted) { _, granted in
+            if granted { SharedAudioEngine.shared.restartAfterPermissionGranted() }
+        }
         .onDisappear { testTask?.cancel() }
+    }
+
+    /// 還沒試錄過：下一步按鈕顯示「略過」
+    private var isTrialSkippable: Bool {
+        currentStep == Step.tryIt.rawValue && pipeline?.trialResult == nil
     }
 
     private func markCompleted() {
@@ -128,12 +139,12 @@ struct OnboardingView: View {
 
     /// 本機模型 / 自架伺服器不需要 API Key，跳過那一步
     private func nextStep() -> Int {
-        if currentStep == Step.aiChoice.rawValue, aiChoice != .cloud { return Step.done.rawValue }
+        if currentStep == Step.aiChoice.rawValue, aiChoice != .cloud { return Step.tryIt.rawValue }
         return currentStep + 1
     }
 
     private func previousStep() -> Int {
-        if currentStep == Step.done.rawValue, aiChoice != .cloud { return Step.aiChoice.rawValue }
+        if currentStep == Step.tryIt.rawValue, aiChoice != .cloud { return Step.aiChoice.rawValue }
         return currentStep - 1
     }
 
@@ -217,14 +228,7 @@ struct OnboardingView: View {
                     description: L10n.Onboarding.micDesc,
                     granted: micGranted
                 ) {
-                    AVAudioApplication.requestRecordPermission { granted in
-                        DispatchQueue.main.async {
-                            micGranted = granted
-                            if !granted {
-                                openSystemSettings("com.apple.preference.security?Privacy_Microphone")
-                            }
-                        }
-                    }
+                    requestMicrophone()
                 }
 
                 permissionRow(
@@ -265,6 +269,13 @@ struct OnboardingView: View {
         // 從系統設定授權回來時自動更新
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             checkPermissions()
+        }
+        // 輔助使用授權沒有通知：停在這頁時每秒檢查，打開開關就立刻變成打勾
+        .task {
+            while !Task.isCancelled {
+                checkPermissions()
+                try? await Task.sleep(for: .seconds(1))
+            }
         }
     }
 
@@ -640,7 +651,38 @@ struct OnboardingView: View {
         }
     }
 
-    // MARK: - Step 4: Done
+    // MARK: - Step 4: Try it
+
+    @ViewBuilder
+    private var tryItStep: some View {
+        if let pipeline {
+            OnboardingTrialView(
+                session: pipeline.session,
+                result: pipeline.trialResult,
+                micGranted: micGranted,
+                onToggle: { pipeline.toggleTrial() },
+                onRequestMic: requestMicrophone
+            )
+            .onDisappear { pipeline.endTrial() }
+            // 從系統設定授權回來時自動更新
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                checkPermissions()
+            }
+        }
+    }
+
+    private func requestMicrophone() {
+        AVAudioApplication.requestRecordPermission { granted in
+            DispatchQueue.main.async {
+                micGranted = granted
+                if !granted {
+                    openSystemSettings("com.apple.preference.security?Privacy_Microphone")
+                }
+            }
+        }
+    }
+
+    // MARK: - Step 5: Done
 
     private var doneStep: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -661,8 +703,13 @@ struct OnboardingView: View {
                     .font(.callout)
                     .foregroundStyle(.orange)
             }
+            if !micGranted {
+                Label(L10n.Onboarding.micTitle + "：" + L10n.Common.notAuthorized, systemImage: "exclamationmark.triangle.fill")
+                    .font(.callout)
+                    .foregroundStyle(.orange)
+            }
             if !accessibilityGranted {
-                Label(L10n.Onboarding.accessibilityTitle + "：" + L10n.Common.notSet, systemImage: "exclamationmark.triangle.fill")
+                Label(L10n.Onboarding.accessibilityTitle + "：" + L10n.Common.notAuthorized, systemImage: "exclamationmark.triangle.fill")
                     .font(.callout)
                     .foregroundStyle(.orange)
             }
@@ -699,5 +746,122 @@ struct OnboardingView: View {
         micGranted = AVAudioApplication.shared.recordPermission == .granted
         speechGranted = SFSpeechRecognizer.authorizationStatus() == .authorized
         accessibilityGranted = AccessibilityManager.shared.isAuthorized
+    }
+}
+
+// MARK: - Trial
+
+/// 試錄一次：只顯示結果，不輸入到任何 App
+struct OnboardingTrialView: View {
+    let session: TranscriptionSession
+    let result: VoicePipeline.TrialResult?
+    let micGranted: Bool
+    var onToggle: () -> Void
+    var onRequestMic: () -> Void
+
+    /// 錯誤狀態幾秒後就會回到待命，這裡留住訊息讓使用者看得完
+    @State private var errorMessage: String?
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                Text(L10n.Onboarding.trialTitle)
+                    .font(.headline)
+                Text(L10n.Onboarding.trialDesc)
+                    .font(.callout)
+                    .foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(L10n.Onboarding.trialExample)
+                    .font(.callout)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                if micGranted {
+                    recorder
+                } else {
+                    HStack {
+                        Label(L10n.Onboarding.trialNeedMic, systemImage: "exclamationmark.triangle.fill")
+                            .font(.callout)
+                            .foregroundStyle(.orange)
+                        Spacer()
+                        Button(L10n.Common.openSettings, action: onRequestMic)
+                            .controlSize(.small)
+                    }
+                }
+
+                if let errorMessage {
+                    Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
+                        .font(.callout)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                if let result {
+                    resultBox(L10n.Onboarding.trialTranscript, result.transcript)
+                    if let refined = result.refined {
+                        resultBox(L10n.Onboarding.trialRefined, refined, highlighted: true)
+                    }
+                    if let note = result.note {
+                        Label(note, systemImage: "info.circle")
+                            .font(.callout)
+                            .foregroundStyle(.orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .onChange(of: session.state) { _, state in
+            switch state {
+            case .error(let message): errorMessage = message
+            case .recording: errorMessage = nil
+            default: break
+            }
+        }
+    }
+
+    private var isRecording: Bool { session.state == .recording }
+
+    private var recorder: some View {
+        HStack(spacing: 12) {
+            Button(action: onToggle) {
+                Label(buttonTitle, systemImage: isRecording ? "stop.fill" : "mic.fill")
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(isRecording ? .red : .accentColor)
+            .disabled(session.state == .processing)
+
+            if isRecording {
+                ProgressView(value: Double(min(max(session.audioLevel, 0), 1)))
+                    .frame(width: 100)
+                    .accessibilityHidden(true)
+                Text(L10n.Onboarding.trialListening)
+                    .font(.callout)
+                    .foregroundColor(.secondary)
+            } else if session.state == .processing {
+                ProgressView().controlSize(.small)
+                Text(L10n.Overlay.processing)
+                    .font(.callout)
+                    .foregroundColor(.secondary)
+            }
+        }
+        .frame(height: 32)
+    }
+
+    private var buttonTitle: String {
+        if isRecording { return L10n.Onboarding.trialStop }
+        return result == nil ? L10n.Onboarding.trialStart : L10n.Onboarding.trialAgain
+    }
+
+    private func resultBox(_ title: String, _ text: String, highlighted: Bool = false) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title).font(.caption).foregroundColor(.secondary)
+            Text(text)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 8)
+            .fill(highlighted ? Color.accentColor.opacity(0.1) : Color.primary.opacity(0.04)))
     }
 }

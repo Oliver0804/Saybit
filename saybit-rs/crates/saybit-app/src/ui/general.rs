@@ -22,10 +22,11 @@ mod keys {
     ];
     pub const OUTPUT: &[&str] = &[
         "輸出", "注入", "inject", "貼上", "paste", "keypress", "逐字", "取代", "replace", "預覽", "preview", "预览", "smart send",
-        "智慧送出", "倒數", "countdown", "自動送出", "自动发送", "enter",
+        "智慧送出", "倒數", "countdown", "自動送出", "自动发送", "enter", "逾時", "超时", "timeout",
     ];
     pub const INTERFACE: &[&str] = &[
         "介面", "語言", "语言", "language", "言語", "膠囊", "胶囊", "capsule", "大小", "size", "縮放", "scale",
+        "點", "点", "click", "tap", "持續聆聽", "持续聆听", "listen", "隱藏", "隐藏", "hide", "閒置", "闲置", "idle",
     ];
     pub const SYSTEM: &[&str] = &[
         "系統", "開機", "啟動", "登入", "launch", "login", "startup", "开机", "启动", "更新", "update", "version", "版本", "歷史",
@@ -629,6 +630,15 @@ fn output_card(ui: &mut Ui, state: &mut AppState) {
         widgets::setting_toggle(ui, &t("general.enablePreview"), Some(&t("general.previewDesc")), &mut s.enable_preview_before_inject);
         if s.enable_preview_before_inject {
             widgets::setting_indent(ui, |ui| {
+                widgets::setting_toggle(
+                    ui,
+                    &t("general.previewAutoInsert"),
+                    Some(&t("general.previewAutoInsertDesc")),
+                    &mut s.preview_timeout_auto_insert,
+                );
+                if !s.preview_timeout_auto_insert {
+                    return;
+                }
                 let txt = seconds(s.preview_timeout_secs);
                 widgets::setting_slider(
                     ui,
@@ -660,6 +670,13 @@ fn output_card(ui: &mut Ui, state: &mut AppState) {
 }
 
 // ───────────────────────────── 介面 ─────────────────────────────
+
+fn capsule_tap_name(a: CapsuleTapAction) -> String {
+    t(match a {
+        CapsuleTapAction::Record => "enum.capsuleTap.record",
+        CapsuleTapAction::Listen => "enum.capsuleTap.listen",
+    })
+}
 
 fn interface_card(ui: &mut Ui, state: &mut AppState) {
     let s = &mut state.settings;
@@ -703,6 +720,19 @@ fn interface_card(ui: &mut Ui, state: &mut AppState) {
             0.5..=2.0,
             0.1,
             Some(&t("general.capsuleSizeDesc")),
+        );
+        widgets::setting_row(ui, &t("general.capsuleTap"), Some(&t("general.capsuleTapDesc")), |ui| {
+            egui::ComboBox::from_id_salt("capsule_tap").selected_text(capsule_tap_name(s.capsule_tap_action)).show_ui(ui, |ui| {
+                for a in [CapsuleTapAction::Record, CapsuleTapAction::Listen] {
+                    ui.selectable_value(&mut s.capsule_tap_action, a, capsule_tap_name(a));
+                }
+            });
+        });
+        widgets::setting_toggle(
+            ui,
+            &t("general.hideCapsuleWhenIdle"),
+            Some(&t("general.hideCapsuleWhenIdleDesc")),
+            &mut s.hide_capsule_when_idle,
         );
     });
 }

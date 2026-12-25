@@ -40,8 +40,8 @@ struct GeneralSettingsView: View {
         static let recording = ["錄音", "录音", "recording", "輸入裝置", "输入设备", "input", "device", "麥克風", "麦克风", "microphone", "mic", "靈敏度", "灵敏度", "sensitivity", "gain", "自動停止", "auto stop", "靜音", "silence", "自动停止", "音量", "volume", "duck", "音效", "sound"]
         static let recognition = ["語音辨識", "语音识别", "speech", "STT", "engine", "whisper", "引擎", "sensevoice", "離線", "offline", "降噪", "noise", "回音", "echo", "AEC", "背景"]
         static let ai = ["AI", "上下文", "context", "選取", "selected", "螢幕", "screen", "ocr", "嘈雜", "noisy", "whisper", "語氣", "tone", "規則", "rule"]
-        static let output = ["輸出", "注入", "inject", "貼上", "paste", "keypress", "逐字", "取代", "replace", "預覽", "preview", "预览", "smart send", "智慧送出", "倒數", "countdown", "自動送出", "自动发送", "enter"]
-        static let interface = ["介面", "語言", "语言", "language", "言語", "膠囊", "胶囊", "capsule", "大小", "size", "縮放", "scale"]
+        static let output = ["輸出", "注入", "inject", "貼上", "paste", "keypress", "逐字", "取代", "replace", "預覽", "preview", "预览", "smart send", "智慧送出", "倒數", "countdown", "自動送出", "自动发送", "enter", "逾時", "超时", "timeout"]
+        static let interface = ["介面", "語言", "语言", "language", "言語", "膠囊", "胶囊", "capsule", "大小", "size", "縮放", "scale", "點", "点", "click", "tap", "持續聆聽", "持续聆听", "listen", "隱藏", "隐藏", "hide", "閒置", "闲置", "idle"]
         static let system = ["系統", "開機", "啟動", "登入", "launch", "login", "startup", "开机", "启动", "更新", "update", "version", "版本", "歷史", "history", "清理", "cleanup", "保留", "retention", "历史", "教學", "tutorial", "教程"]
         static let permissions = ["權限", "permission", "accessibility", "輔助使用", "麥克風", "microphone", "权限", "螢幕錄製", "screen recording", "提醒事項", "行事曆", "calendar", "reminders", "自動化", "automation", "語音辨識", "speech"]
         static let all = [recording, recognition, ai, output, interface, system, permissions]
@@ -357,12 +357,16 @@ struct GeneralSettingsView: View {
                               isOn: $settingsStore.enablePreviewBeforeInject)
                 if settingsStore.enablePreviewBeforeInject {
                     SettingIndent {
-                        SettingSlider(
-                            title: L10n.General.previewTimeout,
-                            valueText: L10n.General.seconds(settingsStore.previewTimeout),
-                            value: $settingsStore.previewTimeout, range: 1.0...10.0, step: 0.5,
-                            description: L10n.General.previewTimeoutDesc
-                        )
+                        SettingToggle(title: L10n.General.previewAutoInsert, description: L10n.General.previewAutoInsertDesc,
+                                      isOn: $settingsStore.previewTimeoutAutoInsert)
+                        if settingsStore.previewTimeoutAutoInsert {
+                            SettingSlider(
+                                title: L10n.General.previewTimeout,
+                                valueText: L10n.General.seconds(settingsStore.previewTimeout),
+                                value: $settingsStore.previewTimeout, range: 1.0...10.0, step: 0.5,
+                                description: L10n.General.previewTimeoutDesc
+                            )
+                        }
                     }
                 }
 
@@ -417,6 +421,24 @@ struct GeneralSettingsView: View {
                     value: $settingsStore.capsuleScale, range: 0.5...2.0, step: 0.1,
                     description: L10n.General.capsuleSizeDesc
                 )
+
+                SettingDivider()
+
+                SettingRow(title: L10n.General.capsuleTap, description: L10n.General.capsuleTapDesc) {
+                    Picker(L10n.General.capsuleTap, selection: $settingsStore.capsuleTapAction) {
+                        ForEach(CapsuleTapAction.allCases) { action in
+                            Text(action.displayName).tag(action)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .fixedSize()
+                }
+
+                SettingDivider()
+
+                SettingToggle(title: L10n.General.hideCapsuleWhenIdle, description: L10n.General.hideCapsuleWhenIdleDesc,
+                              isOn: $settingsStore.hideCapsuleWhenIdle)
             }
         }
     }

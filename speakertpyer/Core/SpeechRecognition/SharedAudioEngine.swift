@@ -195,6 +195,14 @@ class SharedAudioEngine {
         log.info("SharedAudioEngine 已停止", category: "Audio")
     }
 
+    /// 麥克風權限是在 engine 啟動之後才給的話，已啟動的 engine 可能一直收到靜音，要重啟才會有聲音
+    func restartAfterPermissionGranted() {
+        guard isRunning else { return }
+        let uid = currentInputDeviceUID
+        stop()
+        start(inputDeviceUID: uid)
+    }
+
     // MARK: - Input Device
 
     func switchInputDevice(uid: String) {

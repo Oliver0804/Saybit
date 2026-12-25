@@ -18,6 +18,22 @@ struct ErrorContext {
     let appContext: AppContext
 }
 
+/// 錯誤可以在哪裡修好；膠囊依此顯示「開啟設定」按鈕
+enum ErrorRecovery: Equatable {
+    /// 設定 → AI 引擎
+    case apiKey
+    /// 設定 → 一般（語音辨識引擎、Whisper Key、離線模型）
+    case speechEngine
+    /// 系統設定 → 麥克風權限
+    case microphone
+}
+
+/// 沒有開啟「輸入前先預覽」卻進入預覽時，說明原因
+enum PreviewReason: Equatable {
+    case targetChanged
+    case terminal
+}
+
 @Observable
 class TranscriptionSession {
     enum State: Equatable {
@@ -41,6 +57,10 @@ class TranscriptionSession {
     var audioLevel: Float = 0.0
     var smartSendCancelled: Bool = false
     var lastErrorContext: ErrorContext?
+    var errorRecovery: ErrorRecovery?
+    var previewReason: PreviewReason?
+    /// 預覽逾時自動處理的時間點（文字＝自動輸入、行事曆/提醒＝自動取消）；nil 代表會一直等使用者
+    var previewDeadline: Date?
     var modelName: String = ""
     /// 這次錄音使用的語音模式名稱（膠囊上顯示）；一般錄音為 nil
     var modeName: String?
@@ -65,6 +85,9 @@ class TranscriptionSession {
         audioLevel = 0.0
         smartSendCancelled = false
         lastErrorContext = nil
+        errorRecovery = nil
+        previewReason = nil
+        previewDeadline = nil
         modelName = ""
         promptTokens = 0
         completionTokens = 0

@@ -10,6 +10,8 @@ use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 #[derive(Debug, Clone, PartialEq)]
 pub struct TrayModel {
     pub recording: bool,
+    /// STT 收尾 / AI 處理中
+    pub processing: bool,
     pub recording_allowed: bool,
     pub hotkey_label: String,
     /// (id, 顯示名稱含快捷鍵)
@@ -28,6 +30,7 @@ pub struct TrayModel {
 #[derive(Debug, Clone, PartialEq)]
 pub enum TrayAction {
     ToggleRecording,
+    CancelRecording,
     RecordWithMode(String),
     SetPromptStyle(PromptStyle),
     SetTone(ToneStyle),
@@ -82,6 +85,7 @@ pub fn parse_menu_id(id: &str) -> Option<TrayAction> {
     }
     Some(match id {
         "rec.toggle" => TrayAction::ToggleRecording,
+        "rec.cancel" => TrayAction::CancelRecording,
         "smart_send" => TrayAction::ToggleSmartSend,
         "whisper" => TrayAction::ToggleWhisperMode,
         "warn.api_key" => TrayAction::OpenApiSettings,
@@ -103,20 +107,40 @@ pub struct Tray {
     last: Option<TrayModel>,
 }
 
-fn load_icon() -> Option<(Icon, bool)> {
+/// 錄音中在圖示右下角畫紅點：膠囊被擋住時，從系統匣也看得出正在錄音
+fn draw_recording_dot(rgba: &mut [u8], w: u32, h: u32) {
+    let r = w.min(h) as f32 * 0.26;
+    let (cx, cy) = (w as f32 - r, h as f32 - r);
+    for y in 0..h {
+        for x in 0..w {
+            let d = ((x as f32 + 0.5 - cx).powi(2) + (y as f32 + 0.5 - cy).powi(2)).sqrt();
+            if d <= r {
+                let i = ((y * w + x) * 4) as usize;
+                rgba[i..i + 4].copy_from_slice(&[232, 48, 48, 255]);
+            }
+        }
+    }
+}
+
+fn load_icon(recording: bool) -> Option<(Icon, bool)> {
     #[cfg(target_os = "macos")]
     let (bytes, template): (&[u8], bool) = (include_bytes!("../assets/tray-template@2x.png"), true);
     #[cfg(not(target_os = "macos"))]
     let (bytes, template): (&[u8], bool) = (include_bytes!("../assets/tray-color.png"), false);
     let img = image::load_from_memory(bytes).ok()?.into_rgba8();
     let (w, h) = img.dimensions();
-    Icon::from_rgba(img.into_raw(), w, h).ok().map(|i| (i, template))
+    let mut raw = img.into_raw();
+    if recording {
+        draw_recording_dot(&mut raw, w, h);
+    }
+    // template icon 只看透明度，紅色會變成單色，所以錄音中改用一般圖示
+    Icon::from_rgba(raw, w, h).ok().map(|i| (i, template && !recording))
 }
 
 impl Tray {
     /// 必須在事件迴圈已啟動後、在主執行緒呼叫
     pub fn new(model: &TrayModel) -> Option<Self> {
-        let (icon, template) = load_icon()?;
+        let (icon, template) = load_icon(model.recording)?;
         let menu = build_menu(model);
         let builder = TrayIconBuilder::new();
         // template icon（跟著選單列深淺色自動反白）只有 macOS 有這個 API
@@ -128,7 +152,7 @@ impl Tray {
             builder.with_icon(icon)
         };
         let built = builder
-            .with_tooltip("Saybit")
+            .with_tooltip(tooltip(model))
             .with_menu(Box::new(menu))
             .build();
         match built {
@@ -144,8 +168,33 @@ impl Tray {
         if self.last.as_ref() == Some(model) {
             return;
         }
+        let status = |m: &TrayModel| (m.recording, m.processing, m.language);
+        if self.last.as_ref().map(status) != Some(status(model)) {
+            let _ = self.icon.set_tooltip(Some(tooltip(model)));
+        }
+        if self.last.as_ref().map(|m| m.recording) != Some(model.recording) {
+            if let Some((icon, template)) = load_icon(model.recording) {
+                #[cfg(target_os = "macos")]
+                let _ = if template { self.icon.set_icon_templated(Some(icon)) } else { self.icon.set_icon(Some(icon)) };
+                #[cfg(not(target_os = "macos"))]
+                let _ = {
+                    let _ = template;
+                    self.icon.set_icon(Some(icon))
+                };
+            }
+        }
         self.icon.set_menu(Some(Box::new(build_menu(model))));
         self.last = Some(model.clone());
+    }
+}
+
+fn tooltip(m: &TrayModel) -> String {
+    if m.recording {
+        t("tray.tipRecording")
+    } else if m.processing {
+        t("tray.tipProcessing")
+    } else {
+        "Saybit".into()
     }
 }
 
@@ -158,9 +207,14 @@ fn build_menu(m: &TrayModel) -> Menu {
 
     // 錄音（引導未完成時只允許停止）
     let rec_label = if m.recording { t("tray.stopRecording") } else { tf("tray.startRecording", &[("hotkey", &m.hotkey_label)]) };
-    add(&MenuItem::with_id("rec.toggle", rec_label, m.recording || m.recording_allowed, None));
+    let can_record = !m.processing && (m.recording || m.recording_allowed);
+    add(&MenuItem::with_id("rec.toggle", rec_label, can_record, None));
+    if m.recording || m.processing {
+        let label = if m.recording { t("tray.cancelRecording") } else { t("tray.cancelProcessing") };
+        add(&MenuItem::with_id("rec.cancel", label, true, None));
+    }
     if !m.modes.is_empty() {
-        let sub = Submenu::new(t("tray.recordWithMode"), m.recording || m.recording_allowed);
+        let sub = Submenu::new(t("tray.recordWithMode"), can_record);
         for (id, label) in &m.modes {
             let _ = sub.append(&MenuItem::with_id(format!("mode:{id}"), label, true, None));
         }
@@ -223,8 +277,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn recording_dot_only_touches_bottom_right() {
+        let (w, h) = (32u32, 32u32);
+        let mut px = vec![0u8; (w * h * 4) as usize];
+        draw_recording_dot(&mut px, w, h);
+        let at = |x: u32, y: u32| px[((y * w + x) * 4 + 3) as usize];
+        assert_eq!(at(24, 24), 255);
+        assert_eq!(at(2, 2), 0);
+        assert_eq!(at(24, 2), 0);
+    }
+
+    #[test]
     fn menu_ids_round_trip() {
         assert_eq!(parse_menu_id("rec.toggle"), Some(TrayAction::ToggleRecording));
+        assert_eq!(parse_menu_id("rec.cancel"), Some(TrayAction::CancelRecording));
         assert_eq!(parse_menu_id("mode:email"), Some(TrayAction::RecordWithMode("email".into())));
         for s in PROMPT_STYLES {
             assert_eq!(parse_menu_id(&format!("style:{}", prompt_style_key(s))), Some(TrayAction::SetPromptStyle(s)));

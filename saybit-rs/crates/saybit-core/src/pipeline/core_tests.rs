@@ -647,6 +647,10 @@ fn pipeline_needs_selection_and_empty_transcript() {
     *h.p.transcript.lock() = "   ".into();
     h.cmd(toggle());
     h.cmd(toggle());
+    // 沒聽到聲音要告訴使用者，不送 AI、也沒有可重試的內容，之後自動回 idle
+    h.pump_until(|c| matches!(c.snapshot().state, PipelineState::Error(_)));
+    assert!(!h.core.snapshot().can_retry);
+    h.advance(Duration::from_secs(3));
     h.pump_state(PipelineState::Idle);
     assert_eq!(h.p.refine_calls.load(Ordering::SeqCst), 0);
 }
@@ -659,4 +663,82 @@ fn pipeline_language_mapping() {
     assert_eq!(stt_language(&s), "ja");
     s.auto_language_detection = true;
     assert_eq!(stt_language(&s), "auto");
+}
+
+#[test]
+fn pipeline_preview_waits_when_auto_insert_is_off() {
+    let mut h = H::new(|s| {
+        s.enable_preview_before_inject = true;
+        s.preview_timeout_auto_insert = false;
+    });
+    h.cmd(toggle());
+    h.cmd(toggle());
+    h.pump_state(PipelineState::Previewing);
+    h.advance(Duration::from_secs(600));
+    assert_eq!(h.state(), PipelineState::Previewing);
+    assert!(h.p.injected.lock().is_empty());
+    h.cmd(PipelineCommand::ConfirmInject);
+    h.pump_until(|c| c.inject_cancel.is_none() && c.snapshot().state == PipelineState::Done);
+    assert_eq!(h.p.injected.lock().len(), 1);
+}
+
+#[test]
+fn pipeline_trial_shows_result_without_side_effects() {
+    let mut h = H::new(|s| s.enable_smart_send = true);
+    *h.p.selected.lock() = Some("別的 App 選取的文字".into());
+    h.cmd(PipelineCommand::ToggleTrial);
+    assert_eq!(h.state(), PipelineState::Recording);
+    assert_eq!(h.core.snapshot().app_context.selected_text, None);
+    h.cmd(PipelineCommand::ToggleTrial);
+    h.pump_state(PipelineState::Done);
+    let trial = h.core.snapshot().trial.clone().unwrap();
+    assert_eq!(trial, TrialResult { transcript: "你好".into(), refined: Some("你好。".into()), ai_error: None });
+    h.advance(Duration::from_secs(10));
+    assert_eq!(h.state(), PipelineState::Idle);
+    assert!(h.p.injected.lock().is_empty());
+    assert!(h.p.enters.lock().is_empty());
+    assert!(h.p.history.lock().is_empty());
+
+    // 之後的一般錄音照常注入
+    h.cmd(toggle());
+    assert!(h.core.snapshot().trial.is_none());
+    h.cmd(toggle());
+    h.pump_until(|c| matches!(c.snapshot().state, PipelineState::Confirming { .. }));
+    assert_eq!(h.p.injected.lock().len(), 1);
+}
+
+#[test]
+fn pipeline_trial_works_without_api_key_and_reports_ai_failure() {
+    let mut h = H::new(|_| {});
+    *h.p.api_key.lock() = None;
+    h.cmd(PipelineCommand::ToggleTrial);
+    h.cmd(PipelineCommand::ToggleTrial);
+    h.pump_state(PipelineState::Done);
+    let trial = h.core.snapshot().trial.clone().unwrap();
+    assert_eq!((trial.refined, trial.ai_error), (None, Some(TrialAiError::NoApiKey)));
+    assert_eq!(h.p.refine_calls.load(Ordering::SeqCst), 0);
+
+    *h.p.api_key.lock() = Some("sk-test".into());
+    h.p.refine_results.lock().push_back(Err(LlmError::Network("dns".into()).into()));
+    h.cmd(PipelineCommand::ToggleTrial);
+    h.cmd(PipelineCommand::ToggleTrial);
+    h.pump_state(PipelineState::Done);
+    let trial = h.core.snapshot().trial.clone().unwrap();
+    assert_eq!(trial.transcript, "你好");
+    assert!(matches!(trial.ai_error, Some(TrialAiError::Failed(_))));
+    assert!(!h.core.snapshot().can_retry, "試錄失敗不能從膠囊重試，否則會變成真的輸入");
+}
+
+#[test]
+fn pipeline_end_trial_cancels_recording() {
+    let mut h = H::new(|_| {});
+    h.cmd(PipelineCommand::ToggleTrial);
+    h.cmd(PipelineCommand::EndTrial);
+    assert_eq!(h.state(), PipelineState::Idle);
+    assert!(h.core.snapshot().trial.is_none());
+
+    // 不是試錄就不影響
+    h.cmd(toggle());
+    h.cmd(PipelineCommand::EndTrial);
+    assert_eq!(h.state(), PipelineState::Recording);
 }

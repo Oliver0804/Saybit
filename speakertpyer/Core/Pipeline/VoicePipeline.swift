@@ -70,6 +70,18 @@ class VoicePipeline {
     private var emptyTranscriptStreak = 0
     private static let maxEmptyTranscriptStreak = 3
 
+    /// 引導的試錄：結果只給引導頁顯示，不注入、不進歷史、不擷取上下文
+    struct TrialResult: Equatable {
+        let transcript: String
+        /// AI 整理後的文字；沒有 API Key 或 AI 失敗時為 nil
+        var refined: String?
+        /// 沒有 AI 結果的原因
+        var note: String?
+    }
+    private(set) var trialResult: TrialResult?
+    private(set) var isTrial = false
+    private var pendingTrial = false
+
     init(settingsStore: SettingsStore) {
         self.settingsStore = settingsStore
         self.refiner = TextRefiner(settingsStore: settingsStore)
@@ -248,6 +260,7 @@ class VoicePipeline {
         case .recording, .processing:
             log.info("忽略開始錄音：目前狀態為 \(session.state)", category: "Pipeline")
             pendingMode = nil
+            pendingTrial = false
             return
         default:
             break
@@ -264,6 +277,8 @@ class VoicePipeline {
         // 語音模式只對這一次錄音有效（前置檢查失敗也要清掉，避免殘留到下次）
         activeMode = pendingMode
         pendingMode = nil
+        isTrial = pendingTrial
+        pendingTrial = false
         session.modeName = activeMode?.name
 
         // 取消任何 pending 的 autoReset
@@ -287,12 +302,18 @@ class VoicePipeline {
             session.state = .idle
         }
 
+        session.errorRecovery = nil
+        session.previewReason = nil
+
         // Check prerequisites（失敗時 returnToIdle 會從 .error 回來而停止聆聽模式，避免無限循環）
         let provider = settingsStore.selectedProvider
-        if provider.requiresAPIKey, KeychainHelper.loadAPIKey(for: provider.id) == nil {
+        // 試錄沒有 Key 也能跑，只顯示辨識結果
+        if !isTrial, provider.requiresAPIKey, KeychainHelper.loadAPIKey(for: provider.id) == nil {
             log.error("未設定 \(provider.name) API Key", category: "Pipeline")
+            session.lastErrorContext = nil
+            session.errorRecovery = .apiKey
             session.state = .error(L10n.Errors.noAPIKey(provider.name))
-            autoResetState(after: 3.0)
+            autoResetState(after: 6.0)
             return
         }
 
@@ -300,16 +321,20 @@ class VoicePipeline {
         if settingsStore.sttEngine == .whisperAPI {
             guard let key = KeychainHelper.loadAPIKey(for: "whisper_api"), !key.isEmpty else {
                 log.error("未設定 Whisper API Key", category: "Pipeline")
+                session.lastErrorContext = nil
+                session.errorRecovery = .speechEngine
                 session.state = .error(L10n.Errors.noWhisperKey)
-                autoResetState(after: 3.0)
+                autoResetState(after: 6.0)
                 return
             }
         }
 
         if settingsStore.sttEngine == .sherpaSenseVoice, !SherpaModelManager.shared.isInstalled {
             log.error("SenseVoice 模型未下載", category: "Pipeline")
+            session.lastErrorContext = nil
+            session.errorRecovery = .speechEngine
             session.state = .error(SherpaSTTError.modelMissing.localizedDescription)
-            autoResetState(after: 4.0)
+            autoResetState(after: 6.0)
             return
         }
 
@@ -320,8 +345,10 @@ class VoicePipeline {
         }
         guard SharedAudioEngine.shared.isRunning else {
             log.error("麥克風無法啟動，取消錄音", category: "Pipeline")
-            session.state = .error("無法啟動麥克風，請檢查輸入裝置與麥克風權限")
-            autoResetState(after: 4.0)
+            session.lastErrorContext = nil
+            session.errorRecovery = .microphone
+            session.state = .error(L10n.Errors.micUnavailable)
+            autoResetState(after: 6.0)
             return
         }
 
@@ -341,13 +368,13 @@ class VoicePipeline {
         // 螢幕上下文：與錄音並行 OCR，LLM 前再取結果
         screenContextTask?.cancel()
         screenContextTask = nil
-        if settingsStore.enableScreenContext {
+        if settingsStore.enableScreenContext, !isTrial {
             screenContextTask = Task { await ScreenContextCapture.captureFrontWindowText() }
         }
 
         contextCaptureTask?.cancel()
         contextCaptureTask = nil
-        if settingsStore.enableContextAwareness {
+        if settingsStore.enableContextAwareness, !isTrial {
             contextCaptureTask = Task {
                 await TextExtractor.getCurrentContext()
             }
@@ -646,13 +673,68 @@ class VoicePipeline {
             NSSound(named: .init("Pop"))?.play()
         }
 
-        await prepareContextAndRefine(generation: gen)
+        if isTrial {
+            await finishTrial(transcript: transcript, generation: gen)
+        } else {
+            await prepareContextAndRefine(generation: gen)
+        }
     }
 
-    /// 空轉錄：一般情況回 idle；聆聽模式下連續多次（噪音觸發）就停止聆聽並提示
+    // MARK: - Trial（首次引導試錄）
+
+    /// 開始 / 結束試錄
+    func toggleTrial() {
+        switch session.state {
+        case .recording:
+            stopRecordingAndProcess()
+        case .processing:
+            break
+        default:
+            trialResult = nil
+            pendingTrial = true
+            startRecording()
+            enableSilenceAutoStop()
+        }
+    }
+
+    /// 離開試錄頁：還在錄或處理就取消
+    func endTrial() {
+        guard isTrial else { return }
+        cancelRecording()
+        trialResult = nil
+    }
+
+    @MainActor
+    private func finishTrial(transcript: String, generation gen: Int) async {
+        var result = TrialResult(transcript: transcript)
+        let provider = settingsStore.selectedProvider
+        if provider.requiresAPIKey, KeychainHelper.loadAPIKey(for: provider.id)?.isEmpty != false {
+            result.note = L10n.Onboarding.trialNoKey
+        } else {
+            do {
+                let request = RefineRequest(transcript: transcript, selectedText: nil, contextIdentifier: "")
+                let outcome = try await refiner.refine(request, onPartial: { _ in }, onUsage: { _ in })
+                // 行事曆 / 提醒等動作在試錄中不執行，只顯示辨識結果
+                if case .text(let text) = outcome { result.refined = text }
+            } catch {
+                guard isCurrent(gen) else { return }
+                result.note = L10n.Onboarding.trialAIFailed(TextRefiner.friendlyErrorMessage(error))
+            }
+        }
+        guard isCurrent(gen) else { return }
+        trialResult = result
+        session.processedText = result.refined ?? transcript
+        session.state = .done
+        log.info("試錄完成（AI：\(result.refined == nil ? "無" : "有")）", category: "Pipeline")
+        autoResetState(after: 2.0)
+    }
+
+    /// 空轉錄：一般情況提示沒聽到聲音後回 idle；聆聽模式下連續多次（噪音觸發）就停止聆聽並提示
     private func handleEmptyTranscript() {
         guard isListeningModeEnabled else {
-            returnToIdle()
+            // 不能默默消失：使用者講完卻什麼都沒發生，會以為 App 壞了
+            session.state = .error(L10n.Errors.noSpeechDetected)
+            autoResetState(after: 2.5)
             return
         }
         emptyTranscriptStreak += 1
@@ -817,6 +899,7 @@ class VoicePipeline {
                 session.processedText = sanitizeForTarget(text)
                 if isTerminalTarget {
                     // 終端機一律預覽、不自動確認（貼上即執行，必須使用者確認）
+                    session.previewReason = .terminal
                     session.state = .previewing
                     cancelPreviewAutoConfirm()
                     log.info("目標為終端機，強制預覽", category: "Pipeline")
@@ -961,6 +1044,7 @@ class VoicePipeline {
         autoResetTask?.cancel()
         autoResetTask = nil
         session.processedText = ""
+        session.previewReason = nil
         session.state = .processing
         startProcessing { pipeline, gen in
             await pipeline.processWithLLM(generation: gen)
@@ -970,7 +1054,10 @@ class VoicePipeline {
     /// 預覽模式自動確認（使用 settingsStore.previewTimeout）
     private func startPreviewAutoConfirm() {
         cancelPreviewAutoConfirm()
+        // 設定為逾時不貼上：一直等使用者確認或取消，內容不會不見
+        guard settingsStore.previewTimeoutAutoInsert else { return }
         let timeout = settingsStore.previewTimeout
+        session.previewDeadline = Date().addingTimeInterval(timeout)
         previewAutoConfirmTask = Task { @MainActor [weak self] in
             do {
                 try await Task.sleep(for: .seconds(timeout))
@@ -982,6 +1069,7 @@ class VoicePipeline {
     }
 
     private func cancelPreviewAutoConfirm() {
+        session.previewDeadline = nil
         previewAutoConfirmTask?.cancel()
         previewAutoConfirmTask = nil
     }
@@ -990,6 +1078,7 @@ class VoicePipeline {
     private func startPreviewAutoCancel() {
         cancelPreviewAutoConfirm()
         let timeout = settingsStore.previewTimeout
+        session.previewDeadline = Date().addingTimeInterval(timeout)
         previewAutoConfirmTask = Task { @MainActor [weak self] in
             do {
                 try await Task.sleep(for: .seconds(timeout))
@@ -1016,6 +1105,7 @@ class VoicePipeline {
             log.info("前景 App 已變更（目前: \(current)），不自動注入，改為預覽", category: "Inject")
             // 不排自動確認：自動確認會再次比對失敗，只能由使用者確認或取消
             cancelPreviewAutoConfirm()
+            session.previewReason = .targetChanged
             session.state = .previewing
             return
         }

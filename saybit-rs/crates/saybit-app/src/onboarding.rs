@@ -1,5 +1,5 @@
-//! 首次引導（對照 UI/Onboarding/OnboardingView.swift 最新版五步）：
-//! 語言 → 權限 → 選 AI 方式（雲端 / 自架 Ollama·LM Studio；Rust 版沒有 Apple 本機模型）→ API Key → 完成。
+//! 首次引導（對照 UI/Onboarding/OnboardingView.swift 最新版六步）：
+//! 語言 → 權限 → 選 AI 方式（雲端 / 自架 Ollama·LM Studio；Rust 版沒有 Apple 本機模型）→ API Key → 試錄（可略過）→ 完成。
 //! 引導畫在主視窗（root viewport）裡；完成後主視窗切回設定並隱藏。
 
 use crate::theme;
@@ -8,7 +8,7 @@ use crossbeam_channel::{Receiver, TryRecvError};
 use egui::{Color32, RichText, Ui};
 use saybit_core::llm::client::{LlmClient, LlmError};
 use saybit_core::llm::providers;
-use saybit_core::{secure_store, AppLanguage, Settings};
+use saybit_core::{secure_store, AppLanguage, PipelineCommand, PipelineSnapshot, PipelineState, Settings, TrialAiError};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -17,10 +17,11 @@ pub enum Step {
     Permissions,
     AiChoice,
     ApiKey,
+    TryIt,
     Done,
 }
 
-const STEPS: [Step; 5] = [Step::Language, Step::Permissions, Step::AiChoice, Step::ApiKey, Step::Done];
+const STEPS: [Step; 6] = [Step::Language, Step::Permissions, Step::AiChoice, Step::ApiKey, Step::TryIt, Step::Done];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AiChoice {
@@ -32,12 +33,14 @@ pub enum AiChoice {
 pub const CLOUD_PROVIDERS: [&str; 4] = ["openrouter", "openai", "deepseek", "groq"];
 
 /// 引導結束時告訴 App 要做什麼
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum OnboardingOutcome {
     /// 設定有改（語言、服務商…），App 要存檔並廣播
     SettingsChanged,
     /// API key 已寫入 secure_store
     SecretsChanged,
+    /// 試錄的開始／結束／離開
+    Trial(PipelineCommand),
     /// 按了「開始使用」
     Finished,
 }
@@ -59,6 +62,8 @@ pub struct Onboarding {
     accessibility: Option<bool>,
     last_perm_check: Option<Instant>,
     key_loaded_for: Option<String>,
+    /// 錯誤狀態幾秒後就會回到待命，留住訊息讓使用者看得完
+    trial_error: Option<String>,
     /// smoke 模式：不碰平台 / 金鑰庫 / 網路
     smoke: bool,
 }
@@ -81,6 +86,7 @@ impl Onboarding {
             accessibility: None,
             last_perm_check: None,
             key_loaded_for: None,
+            trial_error: None,
             smoke,
         }
     }
@@ -97,19 +103,19 @@ impl Onboarding {
     fn next(&self) -> Step {
         match self.step {
             // 自架伺服器不需要 API Key，跳過那一步
-            Step::AiChoice if self.choice != AiChoice::Cloud => Step::Done,
+            Step::AiChoice if self.choice != AiChoice::Cloud => Step::TryIt,
             s => STEPS[(STEPS.iter().position(|x| *x == s).unwrap_or(0) + 1).min(STEPS.len() - 1)],
         }
     }
 
     fn previous(&self) -> Step {
         match self.step {
-            Step::Done if self.choice != AiChoice::Cloud => Step::AiChoice,
+            Step::TryIt if self.choice != AiChoice::Cloud => Step::AiChoice,
             s => STEPS[STEPS.iter().position(|x| *x == s).unwrap_or(0).saturating_sub(1)],
         }
     }
 
-    pub fn ui(&mut self, ui: &mut Ui, settings: &mut Settings) -> Vec<OnboardingOutcome> {
+    pub fn ui(&mut self, ui: &mut Ui, settings: &mut Settings, snap: &PipelineSnapshot) -> Vec<OnboardingOutcome> {
         let mut out = Vec::new();
         self.poll_test(ui.ctx());
         if self.step == Step::Permissions {
@@ -143,11 +149,13 @@ impl Onboarding {
                     Step::Permissions => self.permissions_step(ui),
                     Step::AiChoice => self.ai_choice_step(ui, settings, &mut out),
                     Step::ApiKey => self.api_key_step(ui, settings, &mut out),
+                    Step::TryIt => self.try_it_step(ui, snap, &mut out),
                     Step::Done => self.done_step(ui, settings),
                 }
             });
 
             ui.separator();
+            let before = self.step;
             ui.horizontal(|ui| {
                 if self.step != Step::Language && ui.button(t("common.previous")).clicked() {
                     self.step = self.previous();
@@ -159,7 +167,7 @@ impl Onboarding {
                             out.push(OnboardingOutcome::SettingsChanged);
                             out.push(OnboardingOutcome::Finished);
                         }
-                    } else if ui.add(theme::primary_button(t("common.next"))).clicked() {
+                    } else if ui.add(theme::primary_button(t(self.next_label(snap)))).clicked() {
                         self.step = self.next();
                         if self.step == Step::Permissions {
                             self.refresh_permissions(true);
@@ -167,8 +175,21 @@ impl Onboarding {
                     }
                 });
             });
+            if before == Step::TryIt && self.step != Step::TryIt {
+                self.trial_error = None;
+                out.push(OnboardingOutcome::Trial(PipelineCommand::EndTrial));
+            }
         });
         out
+    }
+
+    /// 還沒試錄過：下一步按鈕顯示「略過」
+    fn next_label(&self, snap: &PipelineSnapshot) -> &'static str {
+        if self.step == Step::TryIt && snap.trial.is_none() {
+            "onb.trialSkip"
+        } else {
+            "common.next"
+        }
     }
 
     // ── 1. 語言 ──
@@ -481,7 +502,69 @@ impl Onboarding {
         }
     }
 
-    // ── 5. 完成 ──
+    // ── 5. 試錄 ──
+    fn try_it_step(&mut self, ui: &mut Ui, snap: &PipelineSnapshot, out: &mut Vec<OnboardingOutcome>) {
+        ui.label(RichText::new(t("onb.trialTitle")).size(17.0).strong());
+        theme::description(ui, &t("onb.trialDesc"));
+        ui.add_space(6.0);
+        ui.label(t("onb.trialExample"));
+        ui.add_space(10.0);
+
+        match &snap.state {
+            PipelineState::Error(msg) => self.trial_error = Some(msg.clone()),
+            PipelineState::Recording => self.trial_error = None,
+            _ => {}
+        }
+        let recording = snap.state == PipelineState::Recording;
+        let processing = snap.state == PipelineState::Processing;
+        ui.horizontal(|ui| {
+            let label = if recording {
+                format!("⏹ {}", t("onb.trialStop"))
+            } else if snap.trial.is_some() {
+                format!("🎤 {}", t("onb.trialAgain"))
+            } else {
+                format!("🎤 {}", t("onb.trialStart"))
+            };
+            if ui.add_enabled(!processing, theme::primary_button(label)).clicked() {
+                out.push(OnboardingOutcome::Trial(PipelineCommand::ToggleTrial));
+            }
+            if recording {
+                ui.add(egui::ProgressBar::new(snap.audio_level.clamp(0.0, 1.0)).desired_width(100.0));
+                ui.label(RichText::new(t("onb.trialListening")).color(theme::TEXT_DIM));
+            } else if processing {
+                ui.spinner();
+                ui.label(RichText::new(t("overlay.processing")).color(theme::TEXT_DIM));
+            }
+        });
+        ui.add_space(8.0);
+
+        if let Some(msg) = &self.trial_error {
+            ui.add(egui::Label::new(RichText::new(format!("⚠ {msg}")).color(theme::WARNING)).wrap());
+        }
+        let Some(trial) = &snap.trial else { return };
+        let mut boxed = |title: String, text: &str| {
+            theme::glass_card().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                theme::description(ui, &title);
+                ui.add(egui::Label::new(text).wrap());
+            });
+            ui.add_space(6.0);
+        };
+        boxed(t("onb.trialTranscript"), &trial.transcript);
+        if let Some(refined) = &trial.refined {
+            boxed(t("onb.trialRefined"), refined);
+        }
+        let note = match &trial.ai_error {
+            Some(TrialAiError::NoApiKey) => Some(t("onb.trialNoKey")),
+            Some(TrialAiError::Failed(e)) => Some(tf("onb.trialAIFailed", &[("error", e)])),
+            None => None,
+        };
+        if let Some(n) = note {
+            ui.add(egui::Label::new(RichText::new(n).color(theme::WARNING)).wrap());
+        }
+    }
+
+    // ── 6. 完成 ──
     fn done_step(&mut self, ui: &mut Ui, settings: &Settings) {
         ui.label(RichText::new(t("onb.doneTitle")).size(17.0).strong());
         ui.add_space(8.0);
@@ -573,14 +656,27 @@ mod tests {
         let mut o = Onboarding::new(&Settings::default(), true);
         o.step = Step::AiChoice;
         o.choice = AiChoice::Server;
+        assert_eq!(o.next(), Step::TryIt);
+        o.step = Step::TryIt;
         assert_eq!(o.next(), Step::Done);
-        o.step = Step::Done;
         assert_eq!(o.previous(), Step::AiChoice);
         o.choice = AiChoice::Cloud;
         o.step = Step::AiChoice;
         assert_eq!(o.next(), Step::ApiKey);
-        o.step = Step::Done;
+        o.step = Step::TryIt;
         assert_eq!(o.previous(), Step::ApiKey);
+    }
+
+    #[test]
+    fn trial_step_can_be_skipped() {
+        let mut o = Onboarding::new(&Settings::default(), true);
+        let mut snap = PipelineSnapshot::default();
+        assert_eq!(o.next_label(&snap), "common.next");
+        o.step = Step::TryIt;
+        assert_eq!(o.next_label(&snap), "onb.trialSkip");
+        assert_eq!(o.next(), Step::Done);
+        snap.trial = Some(Default::default());
+        assert_eq!(o.next_label(&snap), "common.next");
     }
 
     #[test]

@@ -20,7 +20,7 @@ struct HotKeySettingsView: View {
     // 每張卡片的搜尋關鍵字（卡片顯示與「沒有結果」共用同一份）
     private enum Keys {
         static let hotkey = ["快捷鍵", "hotkey", "shortcut", "快捷键", "鍵盤", "keyboard", "錄製", "record"]
-        static let trigger = ["觸發", "trigger", "模式", "mode", "toggle", "hold", "按住", "雙擊", "double tap", "快捷键"]
+        static let trigger = ["觸發", "trigger", "模式", "mode", "toggle", "hold", "按住", "雙擊", "double tap", "快捷键", "esc", "取消", "cancel"]
         static let voiceModes = ["語音模式", "模式", "mode", "email", "翻譯", "快捷鍵", "url", "raycast", "捷徑"]
         static let guide = ["說明", "guide", "usage", "使用", "步驟", "step", "教學"]
         static let all = [hotkey, trigger, voiceModes, guide]
@@ -124,6 +124,11 @@ struct HotKeySettingsView: View {
                                 .font(.callout)
                                 .foregroundStyle(.secondary)
                                 .padding(.top, 2)
+
+                            SettingDivider()
+
+                            SettingToggle(title: L10n.HotKey.escCancel, description: L10n.HotKey.escCancelDesc,
+                                          isOn: $settingsStore.enableEscCancel)
                         }
                     }
                 }

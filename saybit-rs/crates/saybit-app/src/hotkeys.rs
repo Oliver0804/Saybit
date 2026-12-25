@@ -7,7 +7,7 @@
 
 use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
-use saybit_core::{HotkeyTriggerMode, Settings};
+use saybit_core::{HotkeyTriggerMode, PipelineState, Settings};
 use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -220,6 +220,8 @@ pub enum HotkeyAction {
     Main(TriggerAction),
     /// 語音模式 id
     Mode(String),
+    /// 錄音或處理中按 Esc
+    Cancel,
 }
 
 /// 每組要註冊的快捷鍵（純資料，可測）
@@ -260,6 +262,11 @@ pub fn plan(settings: &Settings) -> Plan {
     Plan { main, modes, warnings }
 }
 
+/// 只在錄音或處理中攔 Esc
+pub fn escape_cancels(enabled: bool, state: &PipelineState) -> bool {
+    enabled && matches!(state, PipelineState::Recording | PipelineState::Processing)
+}
+
 /// 快捷鍵錄製中：暫停所有全域快捷鍵，讓按鍵送進 egui 視窗
 static RECORDER_ACTIVE: AtomicBool = AtomicBool::new(false);
 
@@ -275,6 +282,8 @@ pub struct HotkeyService {
     trigger: TriggerMachine,
     repeat: RepeatFilter,
     paused: bool,
+    /// 只在錄音或處理中註冊的 Esc（取消）；平常不能佔用，否則其他 App 收不到 Esc
+    escape: Option<HotKey>,
 }
 
 impl HotkeyService {
@@ -295,6 +304,26 @@ impl HotkeyService {
             trigger: TriggerMachine::new(HotkeyTriggerMode::Toggle),
             repeat: RepeatFilter::default(),
             paused: false,
+            escape: None,
+        }
+    }
+
+    /// 每幀呼叫：可取消時註冊 Esc（見 `escape_cancels`），其餘時間還給系統
+    pub fn sync_escape(&mut self, cancellable: bool) {
+        let want = cancellable && !recorder_active();
+        if want == self.escape.is_some() {
+            return;
+        }
+        let Some(manager) = &self.manager else { return };
+        if let Some(hk) = self.escape.take() {
+            let _ = manager.unregister(hk);
+            return;
+        }
+        let hk = HotKey::new(None, global_hotkey::hotkey::Code::Escape);
+        // 記下來就算註冊失敗也不會每幀重試；失敗時仍可從系統匣取消
+        self.escape = Some(hk);
+        if let Err(e) = manager.register(hk) {
+            crate::applog::warn("HotKey", format!("Esc 取消鍵註冊失敗：{e}"));
         }
     }
 
@@ -366,6 +395,9 @@ impl HotkeyService {
 
     pub fn handle(&mut self, event: GlobalHotKeyEvent, now: Instant) -> Option<HotkeyAction> {
         let id = event.id();
+        if self.escape.is_some_and(|h| h.id() == id) {
+            return (event.state() == HotKeyState::Pressed).then_some(HotkeyAction::Cancel);
+        }
         if Some(id) == self.main_id {
             let action = match event.state() {
                 HotKeyState::Pressed => self.trigger.on_pressed(now),
@@ -600,6 +632,15 @@ mod tests {
 
     fn ms(base: Instant, n: u64) -> Instant {
         base + Duration::from_millis(n)
+    }
+
+    #[test]
+    fn escape_only_cancels_while_recording_or_processing() {
+        use PipelineState::*;
+        for (state, active) in [(Idle, false), (Listening, false), (Recording, true), (Processing, true), (Previewing, false), (Done, false)] {
+            assert_eq!(escape_cancels(true, &state), active);
+            assert!(!escape_cancels(false, &state));
+        }
     }
 
     #[test]
