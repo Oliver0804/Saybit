@@ -56,6 +56,11 @@ jobs:
             ~/Library/Caches/sherpa-rs
             ~/AppData/Local/sherpa-rs
 
+      # rust-cache 存檔前會清掉 target/debug 裡的 sherpa .so / .dll，但留著 sherpa-rs-sys 的 fingerprint；
+      # 還原後 build script 不會重跑、動態庫不會再複製，cargo test 就找不到。清掉這個套件讓它重跑
+      - name: Rebuild sherpa-rs-sys
+        run: cargo clean -p sherpa-rs-sys
+
       - name: cargo check
         run: cargo check --workspace --all-targets
 
